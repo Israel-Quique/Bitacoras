@@ -1,0 +1,672 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\FuelInvoice;
+use App\Models\ActivityLog;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+
+class MobileUtilityController extends Controller
+{
+    private const HEARTBEAT_TTL_HOURS = 12;
+    private const HEARTBEAT_DUPLICATE_WINDOW_SECONDS = 3;
+    private const BITACORA_SESSION_TTL_HOURS = 24;
+
+    public function locationHeartbeat(Request $request)
+    {
+        $payload = $request->validate([
+            'user_id' => 'nullable|integer|min:0',
+            'driver_id' => 'nullable|integer|min:0',
+            'vehicle_id' => 'required|integer|exists:vehicles,id',
+            'latitude' => 'nullable|numeric|between:-90,90',
+            'lat' => 'nullable|numeric|between:-90,90',
+            'longitude' => 'nullable|numeric|between:-180,180',
+            'lng' => 'nullable|numeric|between:-180,180',
+            'point_timestamp' => 'nullable|numeric|min:0',
+            'timestamp' => 'nullable',
+            'waiting_stop' => 'nullable|boolean',
+            'estado' => 'nullable|string|max:40',
+            'sent_at' => 'nullable|date',
+        ]);
+
+        $lat = $this->asFloat($payload['latitude'] ?? $payload['lat'] ?? null);
+        $lng = $this->asFloat($payload['longitude'] ?? $payload['lng'] ?? null);
+        if (is_null($lat) || is_null($lng)) {
+            return response()->json([
+                'message' => 'Latitude/longitude requeridos.',
+            ], 422);
+        }
+
+        $vehicleId = (int) $payload['vehicle_id'];
+        $cacheKey = "mobile:heartbeat:vehicle:{$vehicleId}";
+        $nowIso = now()->toIso8601String();
+        $incomingTs = $payload['point_timestamp'] ?? $payload['timestamp'] ?? null;
+        $status = $this->normalizeHeartbeatStatus($payload['estado'] ?? null, (bool) ($payload['waiting_stop'] ?? false));
+        $last = Cache::get($cacheKey);
+
+        // Drop near-duplicate writes to avoid unnecessary cache churn.
+        if (is_array($last)) {
+            $sameLat = abs(((float) ($last['latitude'] ?? 0)) - $lat) < 0.00001;
+            $sameLng = abs(((float) ($last['longitude'] ?? 0)) - $lng) < 0.00001;
+            $sameStatus = ((string) ($last['estado'] ?? '')) === $status;
+            $receivedAt = isset($last['received_at']) ? strtotime((string) $last['received_at']) : 0;
+            $freshEnough = $receivedAt > 0 && (time() - $receivedAt) <= self::HEARTBEAT_DUPLICATE_WINDOW_SECONDS;
+
+            if ($sameLat && $sameLng && $sameStatus && $freshEnough) {
+                return response()->json([
+                    'message' => 'Heartbeat ignorado por duplicado reciente.',
+                    'vehicle_id' => $vehicleId,
+                    'received_at' => $nowIso,
+                ]);
+            }
+        }
+
+        Cache::put($cacheKey, [
+            'user_id' => (int) ($payload['user_id'] ?? ($request->user()?->id ?? 0)),
+            'driver_id' => (int) ($payload['driver_id'] ?? 0) ?: null,
+            'vehicle_id' => $vehicleId,
+            'latitude' => $lat,
+            'longitude' => $lng,
+            'point_timestamp' => $incomingTs,
+            'waiting_stop' => $status === 'ESPERA',
+            'estado' => $status,
+            'sent_at' => (string) ($payload['sent_at'] ?? $nowIso),
+            'received_at' => $nowIso,
+        ], now()->addHours(self::HEARTBEAT_TTL_HOURS));
+
+        $this->touchHeartbeatIndex($vehicleId);
+
+        return response()->json([
+            'message' => 'Heartbeat recibido.',
+            'vehicle_id' => $vehicleId,
+            'received_at' => $nowIso,
+        ]);
+    }
+
+    public function bitacoraLoad(Request $request)
+    {
+        $payload = $request->validate([
+            'user_id' => 'nullable|integer|min:0',
+            'driver_id' => 'nullable|integer|min:0',
+            'vehicle_id' => 'required|integer|exists:vehicles,id',
+            'session_id' => 'nullable|integer|min:0',
+            'event' => 'required|string|in:START,FINALIZE',
+            'timeline' => 'nullable|array|max:500',
+            'points' => 'nullable|array|max:500',
+            'point_to_point_segments' => 'nullable|array|max:500',
+            'distance_km' => 'nullable|numeric|min:0',
+            'distanceKm' => 'nullable|numeric|min:0',
+            'sent_at' => 'nullable|date',
+            'qr_data' => 'nullable',
+            'qr_urls' => 'nullable',
+        ]);
+
+        $resolvedUserId = (int) ($request->user()?->id ?? 0);
+        if ($resolvedUserId <= 0 && !empty($payload['user_id'])) {
+            $resolvedUserId = (int) $payload['user_id'];
+        }
+
+        $event = strtoupper((string) $payload['event']);
+        $action = $event === 'START' ? 'BITACORA_LOAD_START' : 'BITACORA_LOAD_FINALIZE';
+        $sessionId = (int) ($payload['session_id'] ?? 0);
+        $timeline = $this->normalizeBitacoraTimeline(
+            $payload['timeline'] ?? null,
+            $payload['points'] ?? null,
+            $payload['point_to_point_segments'] ?? null
+        );
+        $distanceKm = $this->asFloat($payload['distance_km'] ?? $payload['distanceKm'] ?? null);
+        $sessionKey = $this->bitacoraSessionCacheKey($resolvedUserId, (int) $payload['vehicle_id'], $sessionId);
+        $timelineSanitized = is_array($timeline) ? array_values($timeline) : [];
+        $segments = is_array($payload['point_to_point_segments'] ?? null) ? array_values($payload['point_to_point_segments']) : [];
+        $createdCount = 0;
+        $createdIds = [];
+        $qrDataPayload = $payload['qr_data'] ?? $payload['qr_urls'] ?? null;
+        $qrUrls = $this->extractQrUrls($qrDataPayload);
+        $fuelSync = [
+            'requested' => count($qrUrls),
+            'scraped_ok' => 0,
+            'saved_ok' => 0,
+            'saved_ids' => [],
+            'errors' => [],
+        ];
+
+        if ($event === 'START') {
+            Cache::put($sessionKey, [
+                'user_id' => $resolvedUserId > 0 ? $resolvedUserId : null,
+                'driver_id' => (int) ($payload['driver_id'] ?? 0) ?: null,
+                'vehicle_id' => (int) $payload['vehicle_id'],
+                'session_id' => $sessionId ?: null,
+                'sent_at' => (string) ($payload['sent_at'] ?? now()->toIso8601String()),
+                'timeline' => $timelineSanitized,
+                'point_to_point_segments' => $segments,
+            ], now()->addHours(self::BITACORA_SESSION_TTL_HOURS));
+        }
+
+        if ($event === 'FINALIZE' && is_array($timeline) && count($timeline) >= 2) {
+            $pointToPointRequest = Request::create('/api/vehicle-logs/point-to-point', 'POST', [
+                'user_id' => $resolvedUserId > 0 ? $resolvedUserId : null,
+                'driver_id' => (int) ($payload['driver_id'] ?? 0) ?: null,
+                'vehicle_id' => (int) $payload['vehicle_id'],
+                'session_id' => $sessionId ?: null,
+                'timeline' => $timeline,
+                'distance_km' => $distanceKm,
+                'sent_at' => $payload['sent_at'] ?? now()->toIso8601String(),
+            ]);
+            $pointToPointRequest->setUserResolver(fn () => $request->user());
+
+            /** @var JsonResponse $ptpResponse */
+            $ptpResponse = app(VehicleLogApiController::class)->pointToPoint($pointToPointRequest);
+            $ptpStatus = $ptpResponse->getStatusCode();
+            if ($ptpStatus >= 400) {
+                $ptpData = $ptpResponse->getData(true);
+
+                return response()->json([
+                    'message' => 'No se pudo cerrar la bitacora: fallo registro de tramos punto a punto.',
+                    'event' => $event,
+                    'session_id' => $sessionId ?: null,
+                    'details' => is_array($ptpData) ? $ptpData : null,
+                ], $ptpStatus);
+            }
+
+            $ptpData = $ptpResponse->getData(true);
+            $createdCount = (int) ($ptpData['created_count'] ?? 0);
+            $createdIds = is_array($ptpData['vehicle_log_ids'] ?? null) ? $ptpData['vehicle_log_ids'] : [];
+            Cache::forget($sessionKey);
+        }
+
+        if ($event === 'FINALIZE' && !empty($qrUrls)) {
+            $fuelSync = $this->syncMobileQrDataAsFuel(
+                $request,
+                $qrUrls,
+                (int) $payload['vehicle_id'],
+                (int) ($payload['driver_id'] ?? 0)
+            );
+        }
+
+        $log = ActivityLog::create([
+            'user_id' => $resolvedUserId > 0 ? $resolvedUserId : null,
+            'action' => $action,
+            'model' => 'vehicle_log',
+            'record_id' => (int) (($payload['session_id'] ?? 0) ?: $payload['vehicle_id']),
+            'changes_json' => [
+                'driver_id' => (int) ($payload['driver_id'] ?? 0) ?: null,
+                'vehicle_id' => (int) $payload['vehicle_id'],
+                'session_id' => $sessionId ?: null,
+                'distance_km' => $distanceKm,
+                'timeline_count' => count($timelineSanitized),
+                'timeline' => $timelineSanitized,
+                'point_to_point_segments_count' => count($segments),
+                'point_to_point_segments' => $segments,
+                'created_count' => $createdCount,
+                'vehicle_log_ids' => $createdIds,
+                'qr_urls_count' => count($qrUrls),
+                'fuel_sync' => $fuelSync,
+                'sent_at' => (string) ($payload['sent_at'] ?? now()->toIso8601String()),
+            ],
+            'ip_address' => $request->ip(),
+            'user_agent' => (string) $request->userAgent(),
+            'fecha' => now(),
+        ]);
+
+        return response()->json([
+            'message' => 'Carga de bitacora recibida.',
+            'activity_log_id' => $log->id,
+            'event' => $event,
+            'created_count' => $createdCount,
+            'vehicle_log_ids' => $createdIds,
+            'point_to_point_segments_count' => count($segments),
+            'fuel_sync' => $fuelSync,
+        ], 201);
+    }
+
+    public function emergencyAlert(Request $request)
+    {
+        $payload = $request->validate([
+            'type' => 'nullable|string|max:40',
+            'message' => 'required|string|max:1000',
+            'record_id' => 'nullable|integer|min:0',
+            'model' => 'nullable|string|max:120',
+            'changes_json' => 'nullable',
+        ]);
+
+        $log = ActivityLog::create([
+            'user_id' => (int) ($request->user()?->id ?? 0) ?: null,
+            'action' => 'SOS',
+            'model' => (string) ($payload['model'] ?? 'vehicle_assignments'),
+            'record_id' => (int) ($payload['record_id'] ?? 0),
+            'changes_json' => is_string($payload['changes_json'] ?? null)
+                ? json_decode((string) $payload['changes_json'], true)
+                : ($payload['changes_json'] ?? [
+                    'type' => (string) ($payload['type'] ?? 'SOS'),
+                    'message' => (string) $payload['message'],
+                ]),
+            'ip_address' => $request->ip(),
+            'user_agent' => (string) $request->userAgent(),
+            'fecha' => now(),
+        ]);
+
+        return response()->json([
+            'message' => 'Alerta de emergencia registrada.',
+            'activity_log_id' => $log->id,
+        ], 201);
+    }
+
+    public function activityIndex(Request $request)
+    {
+        $user = $request->user();
+        $query = ActivityLog::query()->with('user')->latest('fecha');
+
+        if (!in_array($user?->role, ['admin', 'recepcion'], true)) {
+            $query->where('user_id', (int) $user?->id);
+        }
+
+        if ($request->filled('model')) {
+            $query->where('model', (string) $request->query('model'));
+        }
+        if ($request->filled('action')) {
+            $query->where('action', (string) $request->query('action'));
+        }
+
+        return response()->json($query->paginate(20));
+    }
+
+    public function activityStore(Request $request)
+    {
+        $payload = $request->validate([
+            'user_id' => 'nullable|integer|min:0',
+            'action' => 'required|string|max:120',
+            'model' => 'required|string|max:120',
+            'record_id' => 'nullable|integer|min:0',
+            'changes_json' => 'nullable',
+        ]);
+
+        $resolvedUserId = (int) ($request->user()?->id ?? 0);
+        if ($resolvedUserId <= 0 && !empty($payload['user_id'])) {
+            $resolvedUserId = (int) $payload['user_id'];
+        }
+
+        $changes = $payload['changes_json'] ?? null;
+        if (is_string($changes)) {
+            $decoded = json_decode($changes, true);
+            $changes = is_array($decoded) ? $decoded : ['raw' => $changes];
+        }
+
+        $log = ActivityLog::create([
+            'user_id' => $resolvedUserId > 0 ? $resolvedUserId : null,
+            'action' => (string) $payload['action'],
+            'model' => (string) $payload['model'],
+            'record_id' => (int) ($payload['record_id'] ?? 0),
+            'changes_json' => $changes,
+            'ip_address' => $request->ip(),
+            'user_agent' => (string) $request->userAgent(),
+            'fecha' => now(),
+        ]);
+
+        return response()->json([
+            'message' => 'Actividad registrada.',
+            'activity_log_id' => $log->id,
+        ], 201);
+    }
+
+    public function siatConsultaFactura(Request $request)
+    {
+        $payload = $request->validate([
+            'nit_emisor' => 'required|string|max:30',
+            'cuf' => 'required|string|max:255',
+            'numero_factura' => 'required|string|max:60',
+        ]);
+
+        $nit = preg_replace('/\D+/', '', (string) $payload['nit_emisor']);
+        $numero = preg_replace('/\D+/', '', (string) $payload['numero_factura']);
+        $cuf = trim((string) $payload['cuf']);
+
+        $body = [
+            'nitEmisor' => $nit,
+            'cuf' => $cuf,
+            'numeroFactura' => $numero,
+        ];
+
+        try {
+            $response = Http::timeout(20)
+                ->retry(1, 350)
+                ->withOptions(['verify' => false])
+                ->withHeaders([
+                    'Content-Type' => 'application/json',
+                    'Accept' => 'application/json, text/plain, */*',
+                    'Origin' => 'https://siat.impuestos.gob.bo',
+                    'Referer' => 'https://siat.impuestos.gob.bo/',
+                    'User-Agent' => 'Mozilla/5.0',
+                ])
+                ->put('https://siatrest.impuestos.gob.bo/sre-sfe-shared-v2-rest/consulta/factura', $body);
+
+            if (!$response->ok()) {
+                return response()->json([
+                    'message' => 'SIAT no devolvio respuesta exitosa.',
+                    'status' => $response->status(),
+                    'body' => Str::limit($response->body(), 800),
+                ], 422);
+            }
+
+            return response()->json($response->json());
+        } catch (\Throwable $e) {
+            return response()->json([
+                'message' => 'Error consultando SIAT.',
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    private function asFloat(mixed $value): ?float
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+
+        return is_numeric($value) ? (float) $value : null;
+    }
+
+    private function normalizeHeartbeatStatus(?string $status, bool $waitingStop): string
+    {
+        $normalized = mb_strtoupper(trim((string) $status));
+        if ($normalized !== '') {
+            return Str::limit($normalized, 40, '');
+        }
+
+        return $waitingStop ? 'ESPERA' : 'EN_RUTA';
+    }
+
+    private function touchHeartbeatIndex(int $vehicleId): void
+    {
+        $indexKey = 'mobile:heartbeat:index';
+        $ids = Cache::get($indexKey, []);
+        if (!is_array($ids)) {
+            $ids = [];
+        }
+
+        if (!in_array($vehicleId, $ids, true)) {
+            $ids[] = $vehicleId;
+            Cache::put($indexKey, array_values(array_unique(array_map('intval', $ids))), now()->addHours(self::HEARTBEAT_TTL_HOURS));
+        }
+    }
+
+    private function bitacoraSessionCacheKey(int $userId, int $vehicleId, int $sessionId): string
+    {
+        if ($sessionId > 0) {
+            return "mobile:bitacora:session:{$sessionId}";
+        }
+
+        return "mobile:bitacora:user:{$userId}:vehicle:{$vehicleId}";
+    }
+
+    private function extractQrUrls(mixed $raw): array
+    {
+        if (is_string($raw)) {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                $raw = $decoded;
+            }
+        }
+
+        if (!is_array($raw)) {
+            return [];
+        }
+
+        $urls = [];
+        $stack = [$raw];
+        while (!empty($stack)) {
+            $current = array_pop($stack);
+            if (is_string($current)) {
+                $url = trim($current);
+                if (filter_var($url, FILTER_VALIDATE_URL) && Str::startsWith($url, ['http://', 'https://'])) {
+                    $urls[] = $url;
+                }
+                continue;
+            }
+
+            if (!is_array($current)) {
+                continue;
+            }
+
+            foreach (['url', 'qr_url', 'qrUrl', 'invoice_url', 'qr_payload', 'qr'] as $key) {
+                if (!array_key_exists($key, $current)) {
+                    continue;
+                }
+                $url = trim((string) $current[$key]);
+                if (filter_var($url, FILTER_VALIDATE_URL) && Str::startsWith($url, ['http://', 'https://'])) {
+                    $urls[] = $url;
+                }
+            }
+
+            foreach ($current as $value) {
+                if (is_array($value) || is_string($value)) {
+                    $stack[] = $value;
+                }
+            }
+        }
+
+        return array_values(array_unique($urls));
+    }
+
+    private function normalizeBitacoraTimeline(mixed $timelineRaw, mixed $pointsRaw, mixed $segmentsRaw): array
+    {
+        $timeline = is_array($timelineRaw) ? $timelineRaw : (is_array($pointsRaw) ? $pointsRaw : []);
+        if (!empty($timeline)) {
+            return $timeline;
+        }
+
+        if (!is_array($segmentsRaw) || empty($segmentsRaw)) {
+            return [];
+        }
+
+        $normalized = [];
+        foreach ($segmentsRaw as $segment) {
+            if (!is_array($segment)) {
+                continue;
+            }
+
+            $from = is_array($segment['from'] ?? null) ? $segment['from'] : null;
+            $to = is_array($segment['to'] ?? null) ? $segment['to'] : null;
+            $middle = is_array($segment['intermediate_points'] ?? null)
+                ? $segment['intermediate_points']
+                : (is_array($segment['intermediatePoints'] ?? null) ? $segment['intermediatePoints'] : []);
+
+            if ($from) {
+                $point = $this->normalizeSegmentPoint($from);
+                if ($point) {
+                    $normalized[] = $point;
+                }
+            }
+
+            foreach ($middle as $item) {
+                if (!is_array($item)) {
+                    continue;
+                }
+                $point = $this->normalizeSegmentPoint($item);
+                if ($point) {
+                    $normalized[] = $point;
+                }
+            }
+
+            if ($to) {
+                $point = $this->normalizeSegmentPoint($to);
+                if ($point) {
+                    $normalized[] = $point;
+                }
+            }
+        }
+
+        return array_values($normalized);
+    }
+
+    private function normalizeSegmentPoint(array $source): ?array
+    {
+        $lat = $this->asFloat($source['latitude'] ?? $source['lat'] ?? null);
+        $lng = $this->asFloat($source['longitude'] ?? $source['lng'] ?? null);
+        if (is_null($lat) || is_null($lng)) {
+            return null;
+        }
+
+        return [
+            'latitude' => $lat,
+            'longitude' => $lng,
+            'lat' => $lat,
+            'lng' => $lng,
+            'timestamp' => $source['timestamp'] ?? $source['t'] ?? now()->toIso8601String(),
+            't' => $source['timestamp'] ?? $source['t'] ?? now()->toIso8601String(),
+            'label' => (string) ($source['label'] ?? ''),
+            'address' => (string) ($source['address'] ?? ''),
+        ];
+    }
+
+    private function syncMobileQrDataAsFuel(Request $request, array $urls, int $vehicleId, int $driverId): array
+    {
+        $result = [
+            'requested' => count($urls),
+            'scraped_ok' => 0,
+            'saved_ok' => 0,
+            'saved_ids' => [],
+            'errors' => [],
+        ];
+
+        foreach ($urls as $url) {
+            try {
+                $scrapeRequest = Request::create('/api/fuel-logs/scrape-from-qr', 'POST', ['url' => $url]);
+                $scrapeRequest->setUserResolver(fn () => $request->user());
+                $scrapeResponse = app(FuelScrapeApiController::class)->scrapeFromQr($scrapeRequest);
+                $scrapeStatus = $scrapeResponse->getStatusCode();
+                $scrapePayload = $scrapeResponse->getData(true);
+
+                if ($scrapeStatus >= 400 || !is_array($scrapePayload) || empty($scrapePayload['success'])) {
+                    $result['errors'][] = [
+                        'url' => $url,
+                        'stage' => 'scrape',
+                        'message' => (string) ($scrapePayload['message'] ?? 'No se pudo extraer la factura desde QR.'),
+                    ];
+                    continue;
+                }
+
+                $result['scraped_ok']++;
+                $scrapedData = is_array($scrapePayload['data'] ?? null) ? $scrapePayload['data'] : [];
+
+                $invoiceNumber = trim((string) ($scrapedData['numero_factura'] ?? ''));
+                if ($invoiceNumber !== '' && FuelInvoice::query()->where('numero_factura', $invoiceNumber)->exists()) {
+                    continue;
+                }
+
+                $liters = $this->extractLitersFromScrapedData($scrapedData);
+                $total = $this->extractTotalFromScrapedData($scrapedData, $liters);
+                $station = trim((string) ($scrapedData['razonSocialEmisor'] ?? '')) ?: 'SIN ESTACION';
+                $dateTime = trim((string) ($scrapedData['fecha_emision'] ?? '')) ?: now()->toDateTimeString();
+
+                if ($liters <= 0 || $total <= 0) {
+                    $result['errors'][] = [
+                        'url' => $url,
+                        'stage' => 'normalize',
+                        'message' => 'Factura sin litros/total validos para registrar combustible.',
+                    ];
+                    continue;
+                }
+
+                $storeRequest = Request::create('/api/fuel-logs', 'POST', [
+                    'station' => $station,
+                    'liters' => $liters,
+                    'total_amount' => $total,
+                    'date_time' => $dateTime,
+                    'invoice_number' => $invoiceNumber !== '' ? $invoiceNumber : null,
+                    'customer_name' => (string) ($scrapedData['nombre_cliente'] ?? 'CONSUMO MOVIL'),
+                    'qr_payload' => $url,
+                    'vehicle_id' => $vehicleId > 0 ? $vehicleId : null,
+                    'driver_id' => $driverId > 0 ? $driverId : null,
+                ]);
+                $storeRequest->setUserResolver(fn () => $request->user());
+
+                $storeResponse = app(FuelLogApiController::class)->store($storeRequest);
+                $storeStatus = $storeResponse->getStatusCode();
+                $storePayload = $storeResponse->getData(true);
+
+                if ($storeStatus >= 400) {
+                    $result['errors'][] = [
+                        'url' => $url,
+                        'stage' => 'store',
+                        'message' => (string) ($storePayload['message'] ?? 'No se pudo guardar el combustible.'),
+                    ];
+                    continue;
+                }
+
+                $result['saved_ok']++;
+                $savedId = (int) ($storePayload['id'] ?? 0);
+                if ($savedId > 0) {
+                    $result['saved_ids'][] = $savedId;
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Error procesando qr_data en bitacoraLoad', [
+                    'url' => $url,
+                    'error' => $e->getMessage(),
+                ]);
+                $result['errors'][] = [
+                    'url' => $url,
+                    'stage' => 'exception',
+                    'message' => $e->getMessage(),
+                ];
+            }
+        }
+
+        return $result;
+    }
+
+    private function extractLitersFromScrapedData(array $data): float
+    {
+        $liters = $this->asFloat($data['cantidad'] ?? $data['galones'] ?? null);
+        if (!is_null($liters) && $liters > 0) {
+            return $liters;
+        }
+
+        $details = is_array($data['details'] ?? null) ? $data['details'] : [];
+        $sum = 0.0;
+        foreach ($details as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $sum += (float) ($this->asFloat($row['cantidad'] ?? null) ?? 0.0);
+        }
+
+        return $sum > 0 ? $sum : 0.0;
+    }
+
+    private function extractTotalFromScrapedData(array $data, float $liters): float
+    {
+        $total = $this->asFloat($data['monto_total'] ?? $data['total_calculado'] ?? null);
+        if (!is_null($total) && $total > 0) {
+            return $total;
+        }
+
+        $details = is_array($data['details'] ?? null) ? $data['details'] : [];
+        $sum = 0.0;
+        foreach ($details as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $rowTotal = $this->asFloat($row['subtotal'] ?? null);
+            if (!is_null($rowTotal)) {
+                $sum += $rowTotal;
+            }
+        }
+
+        if ($sum > 0) {
+            return $sum;
+        }
+
+        $unitPrice = $this->asFloat($data['precio_unitario'] ?? $data['precio_galon'] ?? null);
+        if (!is_null($unitPrice) && $unitPrice > 0 && $liters > 0) {
+            return round($unitPrice * $liters, 2);
+        }
+
+        return 0.0;
+    }
+}

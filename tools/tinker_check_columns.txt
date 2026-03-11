@@ -1,0 +1,1 @@
+Schema::getColumnListing('fuel_invoice_details')
