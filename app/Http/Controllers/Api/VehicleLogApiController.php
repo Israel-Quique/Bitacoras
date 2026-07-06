@@ -9,6 +9,7 @@ use App\Models\VehicleAssignment;
 use App\Models\VehicleLog;
 use Illuminate\Support\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
@@ -76,6 +77,7 @@ class VehicleLogApiController extends Controller
 
         $ruta = $this->normalizeRoutePoints(
             $input['ruta_json']
+                ?? $input['points_json']
                 ?? $input['route_points']
                 ?? $input['points']
                 ?? null
@@ -87,22 +89,42 @@ class VehicleLogApiController extends Controller
             'fecha' => $input['fecha'] ?? $input['date'] ?? $input['date_time'] ?? now()->toDateString(),
             'kilometraje_salida' => $kilometrajeSalida ?? 0,
             'kilometraje_llegada' => $kilometrajeLlegada,
-            'recorrido_inicio' => (string) ($input['recorrido_inicio'] ?? $input['origen'] ?? $input['origin'] ?? 'NO DEFINIDO'),
-            'recorrido_destino' => (string) ($input['recorrido_destino'] ?? $input['destino'] ?? $input['destination'] ?? 'NO DEFINIDO'),
+            'recorrido_inicio' => (string) ($input['recorrido_inicio'] ?? $input['origen'] ?? $input['origin'] ?? ''),
+            'recorrido_destino' => (string) ($input['recorrido_destino'] ?? $input['destino'] ?? $input['destination'] ?? ''),
             'abastecimiento_combustible' => (bool) ($input['abastecimiento_combustible'] ?? $input['has_fuel_load'] ?? false),
         ];
         if (Schema::hasColumn('vehicle_log', 'firma_digital')) {
             $payload['firma_digital'] = $input['firma_digital'] ?? $input['signature'] ?? null;
         }
 
-        if (!empty($ruta)) {
-            $payload['ruta_json'] = $ruta;
-        }
-
-        $latInicio = $this->asFloat($input['latitud_inicio'] ?? $input['start_lat'] ?? ($input['start']['lat'] ?? null));
-        $lngInicio = $this->asFloat($input['logitud_inicio'] ?? $input['start_lng'] ?? ($input['start']['lng'] ?? null));
-        $latDestino = $this->asFloat($input['latitud_destino'] ?? $input['end_lat'] ?? ($input['end']['lat'] ?? null));
-        $lngDestino = $this->asFloat($input['logitud_destino'] ?? $input['end_lng'] ?? ($input['end']['lng'] ?? null));
+        $latInicio = $this->asFloat(
+            $input['latitud_inicio']
+                ?? $input['start_latitude']
+                ?? $input['start_lat']
+                ?? ($input['start']['latitude'] ?? null)
+                ?? ($input['start']['lat'] ?? null)
+        );
+        $lngInicio = $this->asFloat(
+            $input['logitud_inicio']
+                ?? $input['start_longitude']
+                ?? $input['start_lng']
+                ?? ($input['start']['longitude'] ?? null)
+                ?? ($input['start']['lng'] ?? null)
+        );
+        $latDestino = $this->asFloat(
+            $input['latitud_destino']
+                ?? $input['end_latitude']
+                ?? $input['end_lat']
+                ?? ($input['end']['latitude'] ?? null)
+                ?? ($input['end']['lat'] ?? null)
+        );
+        $lngDestino = $this->asFloat(
+            $input['logitud_destino']
+                ?? $input['end_longitude']
+                ?? $input['end_lng']
+                ?? ($input['end']['longitude'] ?? null)
+                ?? ($input['end']['lng'] ?? null)
+        );
 
         if (Schema::hasColumn('vehicle_log', 'latitud_inicio') && !is_null($latInicio)) {
             $payload['latitud_inicio'] = $latInicio;
@@ -115,6 +137,53 @@ class VehicleLogApiController extends Controller
         }
         if (Schema::hasColumn('vehicle_log', 'logitud_destino') && !is_null($lngDestino)) {
             $payload['logitud_destino'] = $lngDestino;
+        }
+
+        $startRouteLabel = $this->sanitizeRouteLabel((string) ($payload['recorrido_inicio'] ?? ''));
+        $endRouteLabel = $this->sanitizeRouteLabel((string) ($payload['recorrido_destino'] ?? ''));
+        if (empty($ruta)) {
+            $fallbackRoute = [];
+            $baseTs = (string) ($input['date_time'] ?? $input['sent_at'] ?? now()->toIso8601String());
+            if (!is_null($latInicio) && !is_null($lngInicio)) {
+                $fallbackRoute[] = [
+                    'lat' => $latInicio,
+                    'lng' => $lngInicio,
+                    't' => $baseTs,
+                    'address' => $startRouteLabel ?? '',
+                    'label' => $startRouteLabel ?? 'Inicio',
+                    'is_marked' => true,
+                    'index' => 0,
+                ];
+            }
+            if (!is_null($latDestino) && !is_null($lngDestino)) {
+                $isDifferentEnd = is_null($latInicio) || is_null($lngInicio)
+                    || abs($latDestino - $latInicio) > 0.000001
+                    || abs($lngDestino - $lngInicio) > 0.000001;
+                if ($isDifferentEnd || empty($fallbackRoute)) {
+                    $fallbackRoute[] = [
+                        'lat' => $latDestino,
+                        'lng' => $lngDestino,
+                        't' => $baseTs,
+                        'address' => $endRouteLabel ?? '',
+                        'label' => $endRouteLabel ?? 'Destino',
+                        'is_marked' => true,
+                        'index' => count($fallbackRoute),
+                    ];
+                }
+            }
+            $ruta = $fallbackRoute;
+        }
+
+        if (!empty($ruta)) {
+            $payload['ruta_json'] = $ruta;
+            $firstAddress = (string) ($ruta[0]['address'] ?? '');
+            $lastAddress = (string) ($ruta[array_key_last($ruta)]['address'] ?? '');
+            if (is_null($startRouteLabel) && $firstAddress !== '') {
+                $payload['recorrido_inicio'] = Str::limit($firstAddress, 255, '');
+            }
+            if (is_null($endRouteLabel) && $lastAddress !== '') {
+                $payload['recorrido_destino'] = Str::limit($lastAddress, 255, '');
+            }
         }
 
         $rules = [
@@ -131,20 +200,64 @@ class VehicleLogApiController extends Controller
         if (Schema::hasColumn('vehicle_log', 'firma_digital')) {
             $rules['firma_digital'] = 'nullable|string';
         }
+        if (Schema::hasColumn('vehicle_log', 'latitud_inicio')) {
+            $rules['latitud_inicio'] = 'required|numeric|between:-90,90';
+        }
+        if (Schema::hasColumn('vehicle_log', 'logitud_inicio')) {
+            $rules['logitud_inicio'] = 'required|numeric|between:-180,180';
+        }
+        if (Schema::hasColumn('vehicle_log', 'latitud_destino')) {
+            $rules['latitud_destino'] = 'required|numeric|between:-90,90';
+        }
+        if (Schema::hasColumn('vehicle_log', 'logitud_destino')) {
+            $rules['logitud_destino'] = 'required|numeric|between:-180,180';
+        }
 
         $payload = validator($payload, $rules)->validate();
 
         $log = VehicleLog::create($payload);
 
-        return response()->json($log->load(['vehicle', 'driver']), 201);
+        $manualDistanceKm = null;
+        if (!is_null($kilometrajeSalida) && !is_null($kilometrajeLlegada)) {
+            $manualDistanceKm = max(0, round($kilometrajeLlegada - $kilometrajeSalida, 3));
+        }
+
+        $discrepancyKm = null;
+        if (!is_null($distance) && !is_null($manualDistanceKm)) {
+            $discrepancyKm = round(abs($distance - $manualDistanceKm), 3);
+            if ($discrepancyKm >= 1.0) {
+                Log::warning('Discrepancia detectada entre distance_km y odometro manual.', [
+                    'vehicle_log_id' => $log->id,
+                    'vehicle_id' => $resolvedVehicleId,
+                    'driver_id' => $resolvedDriverId,
+                    'distance_km_app' => $distance,
+                    'distance_km_manual' => $manualDistanceKm,
+                    'discrepancy_km' => $discrepancyKm,
+                ]);
+            }
+        }
+
+        $log->load(['vehicle', 'driver']);
+        $response = $log->toArray();
+        $response['distance_km_app'] = $distance;
+        $response['distance_km_manual'] = $manualDistanceKm;
+        $response['distance_km_discrepancy'] = $discrepancyKm;
+
+        return response()->json($response, 201);
     }
 
     public function pointToPoint(Request $request)
     {
         $input = $request->all();
+        $providedSegments = $this->normalizePointToPointSegments(
+            $input['point_to_point_segments'] ?? $input['segments'] ?? null
+        );
         $timeline = $this->normalizeTimelinePoints($input['timeline'] ?? $input['points'] ?? []);
+        if (empty($providedSegments) && count($timeline) > 2) {
+            $timeline = [$timeline[0], $timeline[count($timeline) - 1]];
+        }
 
-        if (count($timeline) < 2) {
+        if (empty($providedSegments) && count($timeline) < 2) {
             return response()->json([
                 'message' => 'Se requieren al menos 2 puntos para generar bitacora punto a punto.',
             ], 422);
@@ -176,7 +289,9 @@ class VehicleLogApiController extends Controller
                 ?? ($vehicle?->kilometraje_actual ?? $vehicle?->kilometraje_inicial ?? $vehicle?->kilometraje ?? null)
         ) ?? 0.0;
 
-        $segments = $this->buildTimelineSegments($timeline, $distanceKm);
+        $segments = !empty($providedSegments)
+            ? $this->buildProvidedPointToPointSegments($providedSegments, $distanceKm)
+            : $this->buildTimelineSegments($timeline, $distanceKm);
         $created = [];
         $cursorKm = $kmStart;
 
@@ -190,7 +305,11 @@ class VehicleLogApiController extends Controller
                 (int) ($resolvedDriverId ?? 0),
                 (int) $resolvedVehicleId,
                 $sentAt->toDateString(),
-                $segmentSignature
+                $segmentSignature,
+                (float) $start['lat'],
+                (float) $start['lng'],
+                (float) $end['lat'],
+                (float) $end['lng']
             );
             if ($existing) {
                 $created[] = $existing;
@@ -249,6 +368,56 @@ class VehicleLogApiController extends Controller
             'created_count' => count($created),
             'vehicle_log_ids' => collect($created)->pluck('id')->values(),
         ], 201);
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $segments
+     * @return array<int, array{start: array<string, mixed>, end: array<string, mixed>, distance_km: float|null}>
+     */
+    private function buildProvidedPointToPointSegments(array $segments, ?float $distanceKm): array
+    {
+        $normalized = [];
+        $rawLengths = [];
+
+        foreach ($segments as $segment) {
+            $start = $segment['from'] ?? null;
+            $end = $segment['to'] ?? null;
+            if (!is_array($start) || !is_array($end)) {
+                continue;
+            }
+
+            $len = $this->haversineKm(
+                (float) $start['lat'],
+                (float) $start['lng'],
+                (float) $end['lat'],
+                (float) $end['lng']
+            );
+            $rawLengths[] = $len;
+            $normalized[] = [
+                'start' => $start,
+                'end' => $end,
+                'distance_km' => null,
+            ];
+        }
+
+        if (empty($normalized)) {
+            return [];
+        }
+
+        $totalRaw = array_sum($rawLengths);
+        foreach ($normalized as $i => $item) {
+            $piece = null;
+            if (!is_null($distanceKm) && $distanceKm >= 0) {
+                if ($totalRaw > 0) {
+                    $piece = $distanceKm * (($rawLengths[$i] ?? 0) / $totalRaw);
+                } else {
+                    $piece = count($normalized) > 0 ? ($distanceKm / count($normalized)) : 0;
+                }
+            }
+            $normalized[$i]['distance_km'] = $piece;
+        }
+
+        return $normalized;
     }
 
     private function resolveDriverId(Request $request, mixed $candidateDriverId, int $vehicleId): ?int
@@ -355,6 +524,10 @@ class VehicleLogApiController extends Controller
                 'lat' => $lat,
                 'lng' => $lng,
                 't' => is_scalar($timestamp) ? (string) $timestamp : Carbon::now()->toIso8601String(),
+                'address' => (string) ($point['address'] ?? ''),
+                'label' => (string) ($point['label'] ?? $point['point_label'] ?? ''),
+                'is_marked' => !empty($point['isMarked']) || !empty($point['is_marked']) || !empty($point['marked']),
+                'index' => is_numeric($point['index'] ?? null) ? (int) $point['index'] : null,
             ];
         }
 
@@ -398,6 +571,67 @@ class VehicleLogApiController extends Controller
 
         usort($normalized, function (array $a, array $b) {
             return strcmp((string) ($a['t'] ?? ''), (string) ($b['t'] ?? ''));
+        });
+
+        return $normalized;
+    }
+
+    private function normalizePointToPointPoint(mixed $raw): ?array
+    {
+        if (!is_array($raw)) {
+            return null;
+        }
+
+        $lat = $this->asFloat($raw['latitude'] ?? $raw['lat'] ?? null);
+        $lng = $this->asFloat($raw['longitude'] ?? $raw['lng'] ?? null);
+        if (is_null($lat) || is_null($lng)) {
+            return null;
+        }
+
+        $timestamp = $raw['timestamp'] ?? $raw['t'] ?? Carbon::now()->toIso8601String();
+
+        return [
+            'lat' => $lat,
+            'lng' => $lng,
+            't' => is_scalar($timestamp) ? (string) $timestamp : Carbon::now()->toIso8601String(),
+            'address' => (string) ($raw['address'] ?? ''),
+            'label' => (string) ($raw['label'] ?? ''),
+            'is_marked' => !empty($raw['isMarked']) || !empty($raw['is_marked']) || !empty($raw['marked']),
+            'index' => is_numeric($raw['index'] ?? null) ? (int) $raw['index'] : null,
+        ];
+    }
+
+    private function normalizePointToPointSegments(mixed $raw): array
+    {
+        if (is_string($raw)) {
+            $decoded = json_decode($raw, true);
+            $raw = is_array($decoded) ? $decoded : [];
+        }
+
+        if (!is_array($raw)) {
+            return [];
+        }
+
+        $normalized = [];
+        foreach ($raw as $segment) {
+            if (!is_array($segment)) {
+                continue;
+            }
+
+            $from = $this->normalizePointToPointPoint($segment['from'] ?? null);
+            $to = $this->normalizePointToPointPoint($segment['to'] ?? null);
+            if (!$from || !$to) {
+                continue;
+            }
+
+            $normalized[] = [
+                'from' => $from,
+                'to' => $to,
+            ];
+        }
+
+        usort($normalized, function (array $a, array $b) {
+            return strcmp((string) ($a['from']['t'] ?? ''), (string) ($b['from']['t'] ?? ''));
         });
 
         return $normalized;
@@ -486,8 +720,33 @@ class VehicleLogApiController extends Controller
         ]));
     }
 
-    private function findExistingPointToPointLog(int $driverId, int $vehicleId, string $date, string $signature): ?VehicleLog
+    private function findExistingPointToPointLog(
+        int $driverId,
+        int $vehicleId,
+        string $date,
+        string $signature,
+        float $startLat,
+        float $startLng,
+        float $endLat,
+        float $endLng
+    ): ?VehicleLog
     {
+        // 1) Dedupe duro por coordenadas/fecha/vehiculo/conductor.
+        $byCoords = VehicleLog::query()
+            ->where('drivers_id', $driverId)
+            ->where('vehicles_id', $vehicleId)
+            ->whereDate('fecha', $date)
+            ->whereBetween('latitud_inicio', [$startLat - 0.00001, $startLat + 0.00001])
+            ->whereBetween('logitud_inicio', [$startLng - 0.00001, $startLng + 0.00001])
+            ->whereBetween('latitud_destino', [$endLat - 0.00001, $endLat + 0.00001])
+            ->whereBetween('logitud_destino', [$endLng - 0.00001, $endLng + 0.00001])
+            ->latest('id')
+            ->first();
+        if ($byCoords) {
+            return $byCoords;
+        }
+
+        // 2) Fallback por firma en JSON (cuando el motor DB soporte consultas JSON).
         return VehicleLog::query()
             ->where('drivers_id', $driverId)
             ->where('vehicles_id', $vehicleId)
@@ -495,6 +754,49 @@ class VehicleLogApiController extends Controller
             ->whereJsonContains('ruta_json', ['segment_signature' => $signature])
             ->latest('id')
             ->first();
+    }
+
+    private function sanitizeRouteLabel(string $raw): ?string
+    {
+        $label = trim(preg_replace('/\s+/', ' ', $raw) ?? $raw);
+        if ($label === '') {
+            return null;
+        }
+
+        $lower = mb_strtolower($label);
+        if ($this->looksLikeCoordinateLabel($label) || $this->looksLikeDateTimeLabel($label)) {
+            return null;
+        }
+
+        if (in_array($lower, [
+            'sincronizacion app',
+            'en ruta',
+            'no definido',
+            'offline snapshot',
+            'heartbeat',
+            'punto a',
+            'punto b',
+            'punto de salida',
+            'punto de llegada',
+            'ruta iniciada',
+            'ubicacion marcada',
+            'ubicación marcada',
+        ], true)) {
+            return null;
+        }
+
+        return Str::limit($label, 255, '');
+    }
+
+    private function looksLikeCoordinateLabel(string $value): bool
+    {
+        return preg_match('/^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$/', $value) === 1;
+    }
+
+    private function looksLikeDateTimeLabel(string $value): bool
+    {
+        return preg_match('/^\d{1,2}\/\d{1,2}\/\d{4},\s*\d{1,2}:\d{2}/', $value) === 1
+            || preg_match('/^\d{4}-\d{2}-\d{2}t\d{2}:\d{2}/i', $value) === 1;
     }
 
     private function haversineKm(float $lat1, float $lng1, float $lat2, float $lng2): float

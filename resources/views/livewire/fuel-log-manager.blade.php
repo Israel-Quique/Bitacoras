@@ -7,6 +7,8 @@
         .fuel-tables-shell { margin-left: -120px; margin-right: -120px; }
         #location-map { height: 360px; border-radius: 8px; }
         #locationPickerModal .modal-dialog { max-width: 900px; }
+        #bitacora-view-map { height: 420px; border-radius: 8px; }
+        #bitacoraMapModal .modal-dialog { max-width: 980px; }
         .bitacora-style {
             border: 1px solid #cfd6de;
         }
@@ -448,6 +450,24 @@
                                         <td>{{ optional($log->vehicle)->placa ?? '-' }}</td>
                                         <td>{{ optional($log->driver)->nombre ?? '-' }}</td>
                                         <td class="text-center">
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm btn-outline-primary bitacora-map-view-btn"
+                                                title="{{ $log->vehicleLog ? 'Ver recorrido en mapa' : 'Sin bitacora vinculada' }}"
+                                                {{ $log->vehicleLog ? '' : 'disabled' }}
+                                                data-log-id="{{ $log->vehicleLog?->id ?? $log->id }}"
+                                                data-fecha="{{ optional($log->vehicleLog?->fecha ?? $log->invoice?->fecha_emision)->format('d/m/Y') }}"
+                                                data-placa="{{ $log->vehicle?->placa ?? '-' }}"
+                                                data-conductor="{{ $log->driver?->nombre ?? '-' }}"
+                                                data-recorrido-inicio="{{ $log->vehicleLog?->recorrido_inicio ?? '-' }}"
+                                                data-recorrido-destino="{{ $log->vehicleLog?->recorrido_destino ?? '-' }}"
+                                                data-lat-inicio="{{ $log->vehicleLog?->latitud_inicio }}"
+                                                data-lng-inicio="{{ $log->vehicleLog?->logitud_inicio }}"
+                                                data-lat-destino="{{ $log->vehicleLog?->latitud_destino }}"
+                                                data-lng-destino="{{ $log->vehicleLog?->logitud_destino }}"
+                                            >
+                                                <i class="fas fa-eye"></i>
+                                            </button>
                                             @if(auth()->user()?->role !== 'conductor')
                                             <button wire:click="edit({{ $log->id }})" class="btn btn-sm btn-outline-warning"><i class="fas fa-edit"></i></button>
                                             <button wire:click="delete({{ $log->id }})" onclick="return confirm('Confirmar eliminacion?')" class="btn btn-sm btn-outline-danger"><i class="fas fa-trash"></i></button>
@@ -500,6 +520,23 @@
                                         <td>{{ $log->vehicle?->placa ?? '-' }}</td>
                                         <td>{{ $log->driver?->nombre ?? '-' }}</td>
                                         <td class="text-center">
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm btn-outline-primary bitacora-map-view-btn"
+                                                title="Ver recorrido en mapa"
+                                                data-log-id="{{ $log->id }}"
+                                                data-fecha="{{ optional($log->fecha)->format('d/m/Y') }}"
+                                                data-placa="{{ $log->vehicle?->placa ?? '-' }}"
+                                                data-conductor="{{ $log->driver?->nombre ?? '-' }}"
+                                                data-recorrido-inicio="{{ $log->recorrido_inicio ?? '-' }}"
+                                                data-recorrido-destino="{{ $log->recorrido_destino ?? '-' }}"
+                                                data-lat-inicio="{{ $log->latitud_inicio }}"
+                                                data-lng-inicio="{{ $log->logitud_inicio }}"
+                                                data-lat-destino="{{ $log->latitud_destino }}"
+                                                data-lng-destino="{{ $log->logitud_destino }}"
+                                            >
+                                                <i class="fas fa-eye"></i>
+                                            </button>
                                             @if(auth()->user()?->role !== 'conductor')
                                                 @if($log->fuel_log_id)
                                                     <span class="text-muted small">Desde vale</span>
@@ -567,6 +604,27 @@
             <div class="mt-4">{{ $combinedRows->links() }}</div>
         @endif
     @endif
+
+<div class="modal fade" id="bitacoraMapModal" tabindex="-1" aria-labelledby="bitacoraMapModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="bitacoraMapModalLabel">
+                    <i class="fas fa-route me-2"></i>Recorrido de bitacora
+                </h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <div class="small text-muted mb-2" id="bitacora-map-summary">Sin datos.</div>
+                <div id="bitacora-view-map" wire:ignore></div>
+                <div class="small mt-2 text-muted" id="bitacora-map-detail"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cerrar</button>
+            </div>
+        </div>
+    </div>
+</div>
 
 <div class="modal fade" id="locationPickerModal" wire:ignore.self tabindex="-1" aria-labelledby="locationPickerLabel" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered modal-lg">
@@ -906,6 +964,153 @@
         document.addEventListener('livewire:navigated', loadCameras);
         setTimeout(loadCameras, 300);
         startCameraRefreshLoop();
+    })();
+</script>
+<script>
+    (function () {
+        if (window.__fuelBitacoraMapViewerInitialized) return;
+        window.__fuelBitacoraMapViewerInitialized = true;
+
+        const modalEl = document.getElementById('bitacoraMapModal');
+        if (!modalEl || !window.L) return;
+
+        const summaryEl = document.getElementById('bitacora-map-summary');
+        const detailEl = document.getElementById('bitacora-map-detail');
+        const mapContainerId = 'bitacora-view-map';
+        let map = null;
+        let layers = [];
+        let pendingPayload = null;
+
+        function toNumber(value) {
+            const n = Number(value);
+            return Number.isFinite(n) ? n : null;
+        }
+
+        function extractCoordinates(text) {
+            if (!text) return [null, null];
+            const m = String(text).match(/(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/);
+            if (!m) return [null, null];
+            return [toNumber(m[1]), toNumber(m[2])];
+        }
+
+        function validLatLng(lat, lng) {
+            return lat !== null && lng !== null && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+        }
+
+        function ensureMap() {
+            if (map) return;
+            map = L.map(mapContainerId).setView([-16.5, -68.15], 12);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                maxZoom: 19,
+                attribution: '&copy; OpenStreetMap contributors'
+            }).addTo(map);
+        }
+
+        function clearLayers() {
+            if (!map) return;
+            layers.forEach((layer) => map.removeLayer(layer));
+            layers = [];
+        }
+
+        function renderRoute(data) {
+            ensureMap();
+            clearLayers();
+
+            const fromText = data.recorridoInicio || '-';
+            const toText = data.recorridoDestino || '-';
+            if (summaryEl) {
+                summaryEl.textContent = `Bitacora #${data.logId} | Fecha: ${data.fecha} | Vehiculo: ${data.placa} | Conductor: ${data.conductor}`;
+            }
+            if (detailEl) {
+                detailEl.textContent = `Inicio: ${fromText} | Destino: ${toText}`;
+            }
+
+            let fromLat = toNumber(data.latInicio);
+            let fromLng = toNumber(data.lngInicio);
+            let toLat = toNumber(data.latDestino);
+            let toLng = toNumber(data.lngDestino);
+
+            if (!validLatLng(fromLat, fromLng)) {
+                const coords = extractCoordinates(fromText);
+                fromLat = coords[0];
+                fromLng = coords[1];
+            }
+            if (!validLatLng(toLat, toLng)) {
+                const coords = extractCoordinates(toText);
+                toLat = coords[0];
+                toLng = coords[1];
+            }
+
+            const points = [];
+            if (validLatLng(fromLat, fromLng)) points.push([fromLat, fromLng]);
+            if (validLatLng(toLat, toLng)) points.push([toLat, toLng]);
+
+            if (!points.length) {
+                if (detailEl) {
+                    detailEl.textContent += ' | No hay coordenadas validas para mostrar en el mapa.';
+                }
+                map.setView([-16.5, -68.15], 11);
+                return;
+            }
+
+            if (validLatLng(fromLat, fromLng)) {
+                const start = L.marker([fromLat, fromLng]).addTo(map)
+                    .bindPopup(`<strong>Inicio</strong><br>${fromText}`);
+                layers.push(start);
+            }
+
+            if (validLatLng(toLat, toLng)) {
+                const end = L.marker([toLat, toLng]).addTo(map)
+                    .bindPopup(`<strong>Destino</strong><br>${toText}`);
+                layers.push(end);
+            }
+
+            if (points.length === 2) {
+                const line = L.polyline(points, {
+                    color: '#00509d',
+                    weight: 4,
+                    opacity: 0.8,
+                }).addTo(map);
+                layers.push(line);
+            }
+
+            map.fitBounds(L.latLngBounds(points), { padding: [40, 40], maxZoom: 16 });
+        }
+
+        document.addEventListener('click', function (event) {
+            const btn = event.target.closest('.bitacora-map-view-btn');
+            if (!btn) return;
+
+            pendingPayload = {
+                logId: btn.getAttribute('data-log-id') || '-',
+                fecha: btn.getAttribute('data-fecha') || '-',
+                placa: btn.getAttribute('data-placa') || '-',
+                conductor: btn.getAttribute('data-conductor') || '-',
+                recorridoInicio: btn.getAttribute('data-recorrido-inicio') || '-',
+                recorridoDestino: btn.getAttribute('data-recorrido-destino') || '-',
+                latInicio: btn.getAttribute('data-lat-inicio'),
+                lngInicio: btn.getAttribute('data-lng-inicio'),
+                latDestino: btn.getAttribute('data-lat-destino'),
+                lngDestino: btn.getAttribute('data-lng-destino'),
+            };
+
+            const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+            modal.show();
+        });
+
+        modalEl.addEventListener('shown.bs.modal', function () {
+            if (!pendingPayload) return;
+            renderRoute(pendingPayload);
+            if (map) {
+                map.invalidateSize();
+                setTimeout(() => map.invalidateSize(), 120);
+            }
+        });
+
+        modalEl.addEventListener('hidden.bs.modal', function () {
+            clearLayers();
+            pendingPayload = null;
+        });
     })();
 </script>
 <script>

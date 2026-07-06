@@ -10,6 +10,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Str;
 
 class MobileUtilityController extends Controller
@@ -28,6 +29,7 @@ class MobileUtilityController extends Controller
             'lat' => 'nullable|numeric|between:-90,90',
             'longitude' => 'nullable|numeric|between:-180,180',
             'lng' => 'nullable|numeric|between:-180,180',
+            'speed_kmh' => 'nullable|numeric|min:0|max:300',
             'point_timestamp' => 'nullable|numeric|min:0',
             'timestamp' => 'nullable',
             'waiting_stop' => 'nullable|boolean',
@@ -47,6 +49,7 @@ class MobileUtilityController extends Controller
         $cacheKey = "mobile:heartbeat:vehicle:{$vehicleId}";
         $nowIso = now()->toIso8601String();
         $incomingTs = $payload['point_timestamp'] ?? $payload['timestamp'] ?? null;
+        $speedKmh = $this->asFloat($payload['speed_kmh'] ?? null);
         $status = $this->normalizeHeartbeatStatus($payload['estado'] ?? null, (bool) ($payload['waiting_stop'] ?? false));
         $last = Cache::get($cacheKey);
 
@@ -67,20 +70,24 @@ class MobileUtilityController extends Controller
             }
         }
 
-        Cache::put($cacheKey, [
+        $heartbeatEvent = [
             'user_id' => (int) ($payload['user_id'] ?? ($request->user()?->id ?? 0)),
             'driver_id' => (int) ($payload['driver_id'] ?? 0) ?: null,
             'vehicle_id' => $vehicleId,
             'latitude' => $lat,
             'longitude' => $lng,
+            'speed_kmh' => $speedKmh,
             'point_timestamp' => $incomingTs,
             'waiting_stop' => $status === 'ESPERA',
             'estado' => $status,
             'sent_at' => (string) ($payload['sent_at'] ?? $nowIso),
             'received_at' => $nowIso,
-        ], now()->addHours(self::HEARTBEAT_TTL_HOURS));
+        ];
+
+        Cache::put($cacheKey, $heartbeatEvent, now()->addHours(self::HEARTBEAT_TTL_HOURS));
 
         $this->touchHeartbeatIndex($vehicleId);
+        $this->publishHeartbeatEvent($heartbeatEvent);
 
         return response()->json([
             'message' => 'Heartbeat recibido.',
@@ -96,7 +103,7 @@ class MobileUtilityController extends Controller
             'driver_id' => 'nullable|integer|min:0',
             'vehicle_id' => 'required|integer|exists:vehicles,id',
             'session_id' => 'nullable|integer|min:0',
-            'event' => 'required|string|in:START,FINALIZE',
+            'event' => 'required|string|in:START,FINALIZE,POINT_TO_POINT,CARGA',
             'timeline' => 'nullable|array|max:500',
             'points' => 'nullable|array|max:500',
             'point_to_point_segments' => 'nullable|array|max:500',
@@ -104,6 +111,7 @@ class MobileUtilityController extends Controller
             'distanceKm' => 'nullable|numeric|min:0',
             'sent_at' => 'nullable|date',
             'qr_data' => 'nullable',
+            'qrData' => 'nullable',
             'qr_urls' => 'nullable',
         ]);
 
@@ -113,7 +121,13 @@ class MobileUtilityController extends Controller
         }
 
         $event = strtoupper((string) $payload['event']);
-        $action = $event === 'START' ? 'BITACORA_LOAD_START' : 'BITACORA_LOAD_FINALIZE';
+        $action = match ($event) {
+            'START' => 'BITACORA_LOAD_START',
+            'FINALIZE' => 'BITACORA_LOAD_FINALIZE',
+            'POINT_TO_POINT' => 'BITACORA_LOAD_POINT_TO_POINT',
+            'CARGA' => 'BITACORA_LOAD_CARGA',
+            default => 'BITACORA_LOAD',
+        };
         $sessionId = (int) ($payload['session_id'] ?? 0);
         $timeline = $this->normalizeBitacoraTimeline(
             $payload['timeline'] ?? null,
@@ -126,10 +140,11 @@ class MobileUtilityController extends Controller
         $segments = is_array($payload['point_to_point_segments'] ?? null) ? array_values($payload['point_to_point_segments']) : [];
         $createdCount = 0;
         $createdIds = [];
-        $qrDataPayload = $payload['qr_data'] ?? $payload['qr_urls'] ?? null;
+        $qrDataPayload = $payload['qr_data'] ?? $payload['qrData'] ?? $payload['qr_urls'] ?? null;
         $qrUrls = $this->extractQrUrls($qrDataPayload);
+        $structuredFuelEntries = $this->extractStructuredFuelEntries($qrDataPayload);
         $fuelSync = [
-            'requested' => count($qrUrls),
+            'requested' => count($qrUrls) + count($structuredFuelEntries),
             'scraped_ok' => 0,
             'saved_ok' => 0,
             'saved_ids' => [],
@@ -148,13 +163,31 @@ class MobileUtilityController extends Controller
             ], now()->addHours(self::BITACORA_SESSION_TTL_HOURS));
         }
 
-        if ($event === 'FINALIZE' && is_array($timeline) && count($timeline) >= 2) {
+        $timelineCount = is_array($timeline) ? count($timeline) : 0;
+        if (in_array($event, ['POINT_TO_POINT', 'CARGA'], true) && ($timelineCount >= 2 || count($segments) >= 1)) {
+            // En cierre normal de bitacora (START -> FINALIZE) se espera un solo tramo:
+            // del primer punto al ultimo, sin desglosar en n sub-tramos.
+            $timelineForPointToPoint = $event === 'FINALIZE'
+                ? $this->collapseTimelineToFirstLast($timeline)
+                : $timeline;
+            $segmentsForPointToPoint = $segments;
+            if ($event === 'FINALIZE' && is_array($timelineForPointToPoint) && count($timelineForPointToPoint) >= 2) {
+                $fromPoint = $timelineForPointToPoint[0];
+                $toPoint = $timelineForPointToPoint[count($timelineForPointToPoint) - 1];
+                $segmentsForPointToPoint = [[
+                    'from' => $fromPoint,
+                    'to' => $toPoint,
+                    'intermediate_points' => [],
+                ]];
+            }
+
             $pointToPointRequest = Request::create('/api/vehicle-logs/point-to-point', 'POST', [
                 'user_id' => $resolvedUserId > 0 ? $resolvedUserId : null,
                 'driver_id' => (int) ($payload['driver_id'] ?? 0) ?: null,
                 'vehicle_id' => (int) $payload['vehicle_id'],
                 'session_id' => $sessionId ?: null,
-                'timeline' => $timeline,
+                'timeline' => $timelineForPointToPoint,
+                'point_to_point_segments' => $segmentsForPointToPoint,
                 'distance_km' => $distanceKm,
                 'sent_at' => $payload['sent_at'] ?? now()->toIso8601String(),
             ]);
@@ -177,16 +210,44 @@ class MobileUtilityController extends Controller
             $ptpData = $ptpResponse->getData(true);
             $createdCount = (int) ($ptpData['created_count'] ?? 0);
             $createdIds = is_array($ptpData['vehicle_log_ids'] ?? null) ? $ptpData['vehicle_log_ids'] : [];
-            Cache::forget($sessionKey);
         }
 
-        if ($event === 'FINALIZE' && !empty($qrUrls)) {
-            $fuelSync = $this->syncMobileQrDataAsFuel(
-                $request,
-                $qrUrls,
-                (int) $payload['vehicle_id'],
-                (int) ($payload['driver_id'] ?? 0)
-            );
+        $canSyncFuel = $event === 'FINALIZE' && $this->isVehicleInRoute((int) $payload['vehicle_id']);
+
+        if ($event !== 'FINALIZE' && ($fuelSync['requested'] ?? 0) > 0) {
+            $fuelSync['errors'][] = [
+                'stage' => 'rules',
+                'message' => 'El vale de combustible solo se registra al finalizar la bitacora.',
+            ];
+        } elseif (!$canSyncFuel && ($fuelSync['requested'] ?? 0) > 0) {
+            $fuelSync['errors'][] = [
+                'stage' => 'rules',
+                'message' => 'No se puede registrar vale: el vehiculo no esta EN_RUTA al finalizar la bitacora.',
+            ];
+        } else {
+            if (!empty($qrUrls)) {
+                $urlSync = $this->syncMobileQrDataAsFuel(
+                    $request,
+                    $qrUrls,
+                    (int) $payload['vehicle_id'],
+                    (int) ($payload['driver_id'] ?? 0)
+                );
+                $fuelSync = $this->mergeFuelSyncResults($fuelSync, $urlSync);
+            }
+
+            if (!empty($structuredFuelEntries)) {
+                $entrySync = $this->syncMobileStructuredFuelEntries(
+                    $request,
+                    $structuredFuelEntries,
+                    (int) $payload['vehicle_id'],
+                    (int) ($payload['driver_id'] ?? 0)
+                );
+                $fuelSync = $this->mergeFuelSyncResults($fuelSync, $entrySync);
+            }
+        }
+
+        if ($event === 'FINALIZE') {
+            Cache::forget($sessionKey);
         }
 
         $log = ActivityLog::create([
@@ -335,7 +396,6 @@ class MobileUtilityController extends Controller
         try {
             $response = Http::timeout(20)
                 ->retry(1, 350)
-                ->withOptions(['verify' => false])
                 ->withHeaders([
                     'Content-Type' => 'application/json',
                     'Accept' => 'application/json, text/plain, */*',
@@ -395,6 +455,41 @@ class MobileUtilityController extends Controller
         }
     }
 
+    /**
+     * Publica heartbeat en Redis para consumo en tiempo real sin escritura frecuente en DB.
+     * Canales:
+     * - mobile.location.heartbeat
+     * - mobile.location.heartbeat.{vehicle_id}
+     *
+     * @param array<string, mixed> $payload
+     */
+    private function publishHeartbeatEvent(array $payload): void
+    {
+        $channelBase = trim((string) env('MOBILE_HEARTBEAT_CHANNEL', 'mobile.location.heartbeat'));
+        if ($channelBase === '') {
+            $channelBase = 'mobile.location.heartbeat';
+        }
+
+        $vehicleId = (int) ($payload['vehicle_id'] ?? 0);
+        $encoded = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if (!is_string($encoded) || $encoded === '') {
+            return;
+        }
+
+        try {
+            Redis::publish($channelBase, $encoded);
+            if ($vehicleId > 0) {
+                Redis::publish("{$channelBase}.{$vehicleId}", $encoded);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('No se pudo publicar heartbeat en Redis.', [
+                'channel' => $channelBase,
+                'vehicle_id' => $vehicleId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
     private function bitacoraSessionCacheKey(int $userId, int $vehicleId, int $sessionId): string
     {
         if ($sessionId > 0) {
@@ -402,6 +497,21 @@ class MobileUtilityController extends Controller
         }
 
         return "mobile:bitacora:user:{$userId}:vehicle:{$vehicleId}";
+    }
+
+    private function isVehicleInRoute(int $vehicleId): bool
+    {
+        if ($vehicleId <= 0) {
+            return false;
+        }
+
+        $heartbeat = Cache::get("mobile:heartbeat:vehicle:{$vehicleId}");
+        if (!is_array($heartbeat)) {
+            return false;
+        }
+
+        $status = strtoupper(trim((string) ($heartbeat['estado'] ?? '')));
+        return $status === 'EN_RUTA';
     }
 
     private function extractQrUrls(mixed $raw): array
@@ -502,6 +612,167 @@ class MobileUtilityController extends Controller
         }
 
         return array_values($normalized);
+    }
+
+    private function collapseTimelineToFirstLast(array $timeline): array
+    {
+        if (count($timeline) < 2) {
+            return $timeline;
+        }
+
+        $first = $timeline[0];
+        $last = $timeline[array_key_last($timeline)];
+
+        return [$first, $last];
+    }
+
+    private function mergeFuelSyncResults(array $base, array $extra): array
+    {
+        return [
+            'requested' => (int) ($base['requested'] ?? 0),
+            'scraped_ok' => (int) ($base['scraped_ok'] ?? 0) + (int) ($extra['scraped_ok'] ?? 0),
+            'saved_ok' => (int) ($base['saved_ok'] ?? 0) + (int) ($extra['saved_ok'] ?? 0),
+            'saved_ids' => array_values(array_unique(array_merge(
+                is_array($base['saved_ids'] ?? null) ? $base['saved_ids'] : [],
+                is_array($extra['saved_ids'] ?? null) ? $extra['saved_ids'] : []
+            ))),
+            'errors' => array_values(array_merge(
+                is_array($base['errors'] ?? null) ? $base['errors'] : [],
+                is_array($extra['errors'] ?? null) ? $extra['errors'] : []
+            )),
+        ];
+    }
+
+    private function extractStructuredFuelEntries(mixed $raw): array
+    {
+        if (is_string($raw)) {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                $raw = $decoded;
+            } else {
+                return [];
+            }
+        }
+
+        if (!is_array($raw)) {
+            return [];
+        }
+
+        $entries = [];
+        $stack = [$raw];
+
+        while (!empty($stack)) {
+            $current = array_pop($stack);
+            if (!is_array($current)) {
+                continue;
+            }
+
+            $hasFuelShape = isset(
+                $current['numero_factura'],
+                $current['monto_total'],
+                $current['cantidad']
+            ) || isset(
+                $current['invoice_number'],
+                $current['total_amount'],
+                $current['liters']
+            ) || isset(
+                $current['station'],
+                $current['liters'],
+                $current['total_amount']
+            ) || isset(
+                $current['estacion'],
+                $current['litros'],
+                $current['monto']
+            );
+
+            if ($hasFuelShape) {
+                $entries[] = $current;
+            }
+
+            foreach ($current as $value) {
+                if (is_array($value)) {
+                    $stack[] = $value;
+                }
+            }
+        }
+
+        return $entries;
+    }
+
+    private function syncMobileStructuredFuelEntries(Request $request, array $entries, int $vehicleId, int $driverId): array
+    {
+        $result = [
+            'requested' => count($entries),
+            'scraped_ok' => count($entries),
+            'saved_ok' => 0,
+            'saved_ids' => [],
+            'errors' => [],
+        ];
+
+        foreach ($entries as $entry) {
+            try {
+                if (!is_array($entry)) {
+                    continue;
+                }
+
+                $station = trim((string) ($entry['station'] ?? $entry['estacion'] ?? $entry['razon_social_emisor'] ?? $entry['razonSocialEmisor'] ?? 'SIN ESTACION'));
+                $liters = $this->asFloat($entry['liters'] ?? $entry['litros'] ?? $entry['cantidad'] ?? null) ?? 0.0;
+                $total = $this->asFloat($entry['total_amount'] ?? $entry['monto_total'] ?? $entry['monto'] ?? $entry['total'] ?? null) ?? 0.0;
+                $dateTime = trim((string) ($entry['date_time'] ?? $entry['fecha_emision'] ?? $entry['fecha'] ?? now()->toDateTimeString()));
+                $invoiceNumber = trim((string) ($entry['invoice_number'] ?? $entry['numero_factura'] ?? ''));
+                $qrPayload = trim((string) ($entry['qr_payload'] ?? $entry['qr'] ?? $entry['qr_url'] ?? $entry['url'] ?? ''));
+
+                if ($liters <= 0 || $total <= 0) {
+                    $result['errors'][] = [
+                        'stage' => 'normalize',
+                        'message' => 'Entrada qrData sin litros/total validos.',
+                    ];
+                    continue;
+                }
+
+                if ($invoiceNumber !== '' && FuelInvoice::query()->where('numero_factura', $invoiceNumber)->exists()) {
+                    continue;
+                }
+
+                $storeRequest = Request::create('/api/fuel-logs', 'POST', [
+                    'station' => $station !== '' ? $station : 'SIN ESTACION',
+                    'liters' => $liters,
+                    'total_amount' => $total,
+                    'date_time' => $dateTime,
+                    'invoice_number' => $invoiceNumber !== '' ? $invoiceNumber : null,
+                    'customer_name' => (string) ($entry['customer_name'] ?? $entry['nombre_cliente'] ?? 'CONSUMO MOVIL'),
+                    'qr_payload' => $qrPayload !== '' ? $qrPayload : null,
+                    'vehicle_id' => $vehicleId > 0 ? $vehicleId : null,
+                    'driver_id' => $driverId > 0 ? $driverId : null,
+                ]);
+                $storeRequest->setUserResolver(fn () => $request->user());
+
+                $storeResponse = app(FuelLogApiController::class)->store($storeRequest);
+                $storeStatus = $storeResponse->getStatusCode();
+                $storePayload = $storeResponse->getData(true);
+
+                if ($storeStatus >= 400) {
+                    $result['errors'][] = [
+                        'stage' => 'store',
+                        'message' => (string) ($storePayload['message'] ?? 'No se pudo guardar el combustible desde qrData.'),
+                    ];
+                    continue;
+                }
+
+                $result['saved_ok']++;
+                $savedId = (int) ($storePayload['id'] ?? 0);
+                if ($savedId > 0) {
+                    $result['saved_ids'][] = $savedId;
+                }
+            } catch (\Throwable $e) {
+                $result['errors'][] = [
+                    'stage' => 'exception',
+                    'message' => $e->getMessage(),
+                ];
+            }
+        }
+
+        return $result;
     }
 
     private function normalizeSegmentPoint(array $source): ?array

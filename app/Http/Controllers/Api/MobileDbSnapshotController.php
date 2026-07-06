@@ -8,7 +8,6 @@ use App\Services\MobileSyncProcessor;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Auth;
 
 class MobileDbSnapshotController extends Controller
 {
@@ -131,7 +130,7 @@ class MobileDbSnapshotController extends Controller
 
         $processed = false;
         $processError = null;
-        if ($shouldProcessNow) {
+        if ($shouldProcessNow && $this->isSnapshotProcessingEnabled()) {
             try {
                 app(MobileSyncProcessor::class)->processSnapshot($snapshotKey);
                 $processed = true;
@@ -203,7 +202,8 @@ class MobileDbSnapshotController extends Controller
         // --- PASO 2: DISPARAR EL SERVICIO ---
         $isComplete = $tables->every(fn($info) => (bool) ($info['is_complete'] ?? false));
 
-        if ($isComplete) {
+        $processed = false;
+        if ($isComplete && $this->isSnapshotProcessingEnabled()) {
             // Instanciamos el procesador que creaste en app/Services
             $processor = new MobileSyncProcessor();
 
@@ -211,13 +211,17 @@ class MobileDbSnapshotController extends Controller
             $keyToProcess = $payload['snapshot_key'] ?? $rows->last()->snapshot_key;
 
             $processor->processSnapshot($keyToProcess);
+            $processed = true;
 
             Log::info("¡Éxito! Sincronización procesada para la llave: " . $keyToProcess);
         }
 
         return response()->json([
-            'message' => $isComplete ? 'Snapshot completo y procesado.' : 'Snapshot incompleto.',
+            'message' => $isComplete
+                ? ($processed ? 'Snapshot completo y procesado.' : 'Snapshot completo (sin procesamiento).')
+                : 'Snapshot incompleto.',
             'is_complete' => $isComplete,
+            'processed' => $processed,
             'snapshot_key' => $rows->last()?->snapshot_key,
             'tables' => $tables,
         ]);
@@ -226,8 +230,15 @@ class MobileDbSnapshotController extends Controller
     // Unificamos el 'store' para que no use auth()->id()
     public function store(Request $request, MobileSyncProcessor $processor)
     {
-        // Cambiamos a Auth::id() para evitar el error de Intelephense
-        $userId = Auth::id() ?? 26;
+        $user = $request->user();
+        if (!$user) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'No autenticado.',
+            ], 401);
+        }
+
+        $userId = (int) $user->id;
 
         $snapshot = MobileDbSnapshot::create([
             'user_id' => $userId,
@@ -238,8 +249,15 @@ class MobileDbSnapshotController extends Controller
             'payload_json' => json_encode($request->all()),
         ]);
 
-        $processor->processSnapshot($snapshot->snapshot_key);
+        if ($this->isSnapshotProcessingEnabled()) {
+            $processor->processSnapshot($snapshot->snapshot_key);
+        }
 
         return response()->json(['status' => 'success']);
+    }
+
+    private function isSnapshotProcessingEnabled(): bool
+    {
+        return (bool) env('MOBILE_SNAPSHOT_PROCESS_ENABLED', false);
     }
 }

@@ -15,6 +15,8 @@ use Illuminate\Support\Facades\Cache;
 
 class MapController extends Controller
 {
+    private const LIVE_STALE_SECONDS = 20;
+
     public function index(Request $request)
     {
         $user = $request->user();
@@ -38,7 +40,7 @@ class MapController extends Controller
         }
 
         if ($mode === 'offline') {
-            $vehicles = $this->buildOfflineVehicles($user);
+            $vehicles = $this->annotateStaleness($this->buildOfflineVehicles($user));
 
             return response()->json([
                 'mode' => 'offline',
@@ -49,7 +51,7 @@ class MapController extends Controller
 
         $query = VehicleLog::query()
             ->with(['vehicle.brand', 'driver'])
-            ->whereDate('fecha', now()->toDateString())
+            ->whereDate('fecha', '>=', now()->subDays(30)->toDateString())
             ->orderByDesc('fecha')
             ->orderByDesc('id');
 
@@ -72,7 +74,7 @@ class MapController extends Controller
             ->values()
             ->all();
 
-        $vehicles = $this->mergeHeartbeatVehicles($vehicles, $user);
+        $vehicles = $this->annotateStaleness($this->mergeHeartbeatVehicles($vehicles, $user));
 
         return response()->json([
             'mode' => 'online',
@@ -174,6 +176,8 @@ class MapController extends Controller
                     'points' => [],
                     'points_count' => 0,
                     'marked_points' => [],
+                    'heartbeat_received_at' => null,
+                    'current_speed_kmh' => null,
                 ];
             }
 
@@ -234,6 +238,13 @@ class MapController extends Controller
             return null;
         }
 
+        if (empty($lastPoint['t'])) {
+            $lastPoint['t'] = optional($latest->fecha)->toIso8601String()
+                ?? optional($latest->updated_at)->toIso8601String()
+                ?? optional($latest->created_at)->toIso8601String()
+                ?? now()->toIso8601String();
+        }
+
         return [
             'vehicle_id' => (int) ($latest->vehicles_id ?? 0),
             'placa' => (string) ($latest->vehicle?->placa ?? 'SIN PLACA'),
@@ -254,6 +265,8 @@ class MapController extends Controller
             'points' => $points,
             'points_count' => count($points),
             'marked_points' => array_values(array_filter($points, fn (array $p) => !empty($p['is_marked']))),
+            'heartbeat_received_at' => null,
+            'current_speed_kmh' => null,
         ];
     }
 
@@ -490,12 +503,15 @@ class MapController extends Controller
                 'is_marked' => false,
                 'address' => '',
                 'point_label' => (string) ($hb['estado'] ?? ($hb['waiting_stop'] ?? false ? 'ESPERA' : 'EN_RUTA')),
+                'speed_kmh' => $this->asFloat($hb['speed_kmh'] ?? null),
             ];
 
             $existing = $vehiclesById->get($vehicleId);
             if (is_array($existing)) {
                 $existing['last_point'] = $lastPoint;
                 $existing['current_address'] = $lastPoint['point_label'];
+                $existing['heartbeat_received_at'] = (string) ($hb['received_at'] ?? '');
+                $existing['current_speed_kmh'] = $this->asFloat($hb['speed_kmh'] ?? null);
                 if (($existing['driver_id'] ?? 0) <= 0 && $driverId > 0) {
                     $existing['driver_id'] = $driverId;
                 }
@@ -533,9 +549,57 @@ class MapController extends Controller
                 'points' => [$lastPoint],
                 'points_count' => 1,
                 'marked_points' => [],
+                'heartbeat_received_at' => (string) ($hb['received_at'] ?? ''),
+                'current_speed_kmh' => $this->asFloat($hb['speed_kmh'] ?? null),
             ]);
         }
 
         return $vehiclesById->values()->all();
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $vehicles
+     * @return array<int, array<string, mixed>>
+     */
+    private function annotateStaleness(array $vehicles): array
+    {
+        return array_map(function (array $vehicle) {
+            $reference = $vehicle['heartbeat_received_at'] ?? null;
+            if (!is_string($reference) || trim($reference) === '') {
+                $reference = (string) data_get($vehicle, 'last_point.t', '');
+            }
+
+            $seconds = $this->secondsSince($reference);
+            $isStale = $seconds === null ? true : $seconds > self::LIVE_STALE_SECONDS;
+
+            $vehicle['seconds_since_update'] = $seconds;
+            $vehicle['is_stale'] = $isStale;
+            $vehicle['stale_after_seconds'] = self::LIVE_STALE_SECONDS;
+
+            return $vehicle;
+        }, $vehicles);
+    }
+
+    private function secondsSince(?string $value): ?int
+    {
+        if (!is_string($value) || trim($value) === '') {
+            return null;
+        }
+
+        try {
+            if (is_numeric($value)) {
+                $numeric = (float) $value;
+                $time = $numeric > 1000000000000
+                    ? Carbon::createFromTimestampMs((int) $numeric)
+                    : Carbon::createFromTimestamp((int) $numeric);
+            } else {
+                $time = Carbon::parse($value);
+            }
+        } catch (\Throwable) {
+            return null;
+        }
+
+        $seconds = $time->diffInSeconds(now(), false);
+        return $seconds < 0 ? 0 : $seconds;
     }
 }

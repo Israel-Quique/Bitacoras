@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\Test;
 use Tests\TestCase;
 use App\Models\User;
 use App\Models\Driver;
@@ -14,7 +15,7 @@ class RoleAccessTest extends TestCase
 {
     use RefreshDatabase;
 
-    /** @test */
+    #[Test]
     public function recepcion_can_see_activity_logs()
     {
         $user = User::factory()->create(['role' => 'recepcion']);
@@ -23,7 +24,7 @@ class RoleAccessTest extends TestCase
             ->assertStatus(200);
     }
 
-    /** @test */
+    #[Test]
     public function conductor_sees_only_their_vehicle_in_index()
     {
         $vehicle1 = Vehicle::factory()->create();
@@ -48,7 +49,7 @@ class RoleAccessTest extends TestCase
             ->assertDontSee($vehicle2->placa);
     }
 
-    /** @test */
+    #[Test]
     public function conductor_cannot_access_fuel_log_index()
     {
         $user = User::factory()->create(['role' => 'conductor']);

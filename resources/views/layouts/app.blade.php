@@ -37,7 +37,30 @@
             line-height: 1.25;
             font-size: 0.92rem;
         }
+        .sidebar button.menu-toggle {
+            width: 100%;
+            border: 0;
+            background: transparent;
+            text-align: left;
+            color: var(--sidebar-text);
+            padding: 9px 14px;
+            display: block;
+            border-left: 3px solid transparent;
+            transition: background-color 0.2s ease, border-color 0.2s ease;
+            line-height: 1.25;
+            font-size: 0.92rem;
+        }
         .sidebar a:hover, .sidebar a.active { background-color: #0a4a86; color: #fff; border-left-color: var(--secondary-color); }
+        .sidebar button.menu-toggle:hover,
+        .sidebar button.menu-toggle.active {
+            background-color: #0a4a86;
+            color: #fff;
+            border-left-color: var(--secondary-color);
+        }
+        .sidebar .submenu .nav-link {
+            padding-left: 32px;
+            font-size: 0.89rem;
+        }
         .sidebar .menu-group small { font-size: 0.7rem; letter-spacing: 0.04em; }
         .card { border: none; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.07); transition: transform 0.25s ease, box-shadow 0.25s ease; }
         .card:hover { transform: translateY(-4px); box-shadow: 0 6px 18px rgba(0,0,0,0.1); }
@@ -73,7 +96,8 @@
             .app-shell { flex-direction: column; }
             .sidebar { width: 100% !important; min-height: auto; padding-top: 10px; }
             .sidebar .nav.flex-column { display: flex; flex-direction: row; flex-wrap: wrap; gap: 4px; padding: 0 8px 12px 8px; }
-            .sidebar .nav.flex-column > a { width: calc(50% - 2px); border-left: 0; border-radius: 6px; padding: 10px 12px; }
+            .sidebar .nav.flex-column > a,
+            .sidebar .nav.flex-column > button.menu-toggle { width: calc(50% - 2px); border-left: 0; border-radius: 6px; padding: 10px 12px; }
             .sidebar .nav.flex-column > div { width: 100%; margin-top: 12px !important; margin-bottom: 6px !important; padding-left: 4px !important; }
             .main-content { max-width: 100%; padding: 15px; }
         }
@@ -81,7 +105,8 @@
             .main-content { padding: 15px; }
             .page-title { font-size: 1.5rem; }
             .stat-value { font-size: 1.5rem; }
-            .sidebar .nav.flex-column > a { width: 100%; }
+            .sidebar .nav.flex-column > a,
+            .sidebar .nav.flex-column > button.menu-toggle { width: 100%; }
             .btn, .form-control, .form-select { font-size: 1rem; }
             .card .card-header { font-size: 1rem; }
             .table th, .table td { font-size: 1.02rem; }
@@ -101,21 +126,7 @@
         </div>
 
         <div class="nav flex-column">
-            
-
-            @php $role = auth()->user()->role; @endphp
-
-            @if($role === 'conductor')
-                @include('layouts.partials.sidebar-menu-conductor')
-            @endif
-
-            @if(in_array($role, ['admin','recepcion']))
-                @include('layouts.partials.sidebar-menu-staff')
-            @endif
-
-            @if($role === 'admin')
-                @include('layouts.partials.sidebar-menu-admin-extra')
-            @endif
+            @include('layouts.partials.sidebar-menu-staff')
         </div>
     </nav>
 

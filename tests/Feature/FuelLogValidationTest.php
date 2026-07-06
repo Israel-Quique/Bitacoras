@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\Test;
 use Tests\TestCase;
 use App\Models\User;
 
@@ -10,7 +11,7 @@ class FuelLogValidationTest extends TestCase
 {
     use RefreshDatabase;
 
-    /** @test */
+    #[Test]
     public function fecha_emision_with_seconds_is_accepted_when_creating_fuel_invoice()
     {
         $admin = User::factory()->create(['role' => 'admin']);

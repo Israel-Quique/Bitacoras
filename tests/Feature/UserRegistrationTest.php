@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\Test;
 use Tests\TestCase;
 use App\Models\User;
 
@@ -10,7 +11,7 @@ class UserRegistrationTest extends TestCase
 {
     use RefreshDatabase;
 
-    /** @test */
+    #[Test]
     public function registering_driver_redirects_to_drivers_create()
     {
         $response = $this->post('/register', [
@@ -28,7 +29,7 @@ class UserRegistrationTest extends TestCase
         ]);
     }
 
-    /** @test */
+    #[Test]
     public function registering_normal_user_redirects_to_dashboard()
     {
         $response = $this->post('/register', [
@@ -46,7 +47,7 @@ class UserRegistrationTest extends TestCase
         ]);
     }
 
-    /** @test */
+    #[Test]
     public function registering_recepcion_redirects_to_dashboard()
     {
         $response = $this->post('/register', [

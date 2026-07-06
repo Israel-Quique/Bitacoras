@@ -125,14 +125,48 @@ class FuelLogManager extends Component
                 $this->vehicle_id = null;
             }
         } else {
-            $vehicleRows = \App\Models\Vehicle::orderBy('placa')->get(['id', 'placa', 'kilometraje_actual']);
+            $date = $this->assignmentDate();
+            $activeAssignments = VehicleAssignment::query()
+                ->where('activo', true)
+                ->whereNotNull('vehicle_id')
+                ->whereNotNull('driver_id')
+                ->where(function ($q) use ($date) {
+                    $q->whereNull('fecha_inicio')->orWhereDate('fecha_inicio', '<=', $date);
+                })
+                ->where(function ($q) use ($date) {
+                    $q->whereNull('fecha_fin')->orWhereDate('fecha_fin', '>=', $date);
+                });
+
+            $vehicleIds = (clone $activeAssignments)
+                ->pluck('vehicle_id')
+                ->unique()
+                ->map(fn ($id) => (int) $id)
+                ->values()
+                ->all();
+
+            $driverIds = (clone $activeAssignments)
+                ->pluck('driver_id')
+                ->unique()
+                ->map(fn ($id) => (int) $id)
+                ->values()
+                ->all();
+
+            $vehicleRows = \App\Models\Vehicle::query()
+                ->whereIn('id', $vehicleIds)
+                ->orderBy('placa')
+                ->get(['id', 'placa', 'kilometraje_actual']);
             $this->vehicles = $vehicleRows->pluck('placa', 'id')->toArray();
             $this->vehicleKmMap = $vehicleRows
                 ->mapWithKeys(fn ($v) => [(int) $v->id => $v->kilometraje_actual !== null ? (float) $v->kilometraje_actual : null])
                 ->toArray();
-            $this->drivers = \App\Models\Driver::withTrashed()->orderBy('nombre')->pluck('nombre', 'id')->toArray();
+            $this->drivers = \App\Models\Driver::withTrashed()
+                ->whereIn('id', $driverIds)
+                ->orderBy('nombre')
+                ->pluck('nombre', 'id')
+                ->toArray();
         }
 
+        $this->ensureVehicleInOptions($this->vehicle_id);
         $this->ensureDriverInOptions($this->driver_id);
 
         $query = FuelLog::query()
@@ -1024,22 +1058,49 @@ class FuelLogManager extends Component
 
     private function findVehicleAssignmentByVehicleId(int $vehicleId): ?VehicleAssignment
     {
-        // 1) Priorizar registros donde el vehiculo tenga conductor asignado.
-        $withDriver = VehicleAssignment::query()
+        $date = $this->assignmentDate();
+        $base = VehicleAssignment::query()
             ->where('vehicle_id', $vehicleId)
+            ->orderByDesc('fecha_inicio')
+            ->orderByDesc('id');
+
+        // 1) Asignacion activa por fecha del formulario.
+        $matchByDate = (clone $base)
             ->whereNotNull('driver_id')
-            ->orderByDesc('id')
+            ->where('activo', true)
+            ->where(function ($q) use ($date) {
+                $q->whereNull('fecha_inicio')->orWhereDate('fecha_inicio', '<=', $date);
+            })
+            ->where(function ($q) use ($date) {
+                $q->whereNull('fecha_fin')->orWhereDate('fecha_fin', '>=', $date);
+            })
             ->first();
 
-        if ($withDriver) {
-            return $withDriver;
+        if ($matchByDate) {
+            return $matchByDate;
         }
 
-        // 2) Si existe el vehiculo en asignaciones pero sin conductor, devolver ese registro.
-        return VehicleAssignment::query()
-            ->where('vehicle_id', $vehicleId)
-            ->orderByDesc('id')
+        // 2) Cualquier asignacion activa con conductor.
+        $activeWithDriver = (clone $base)
+            ->whereNotNull('driver_id')
+            ->where('activo', true)
             ->first();
+
+        if ($activeWithDriver) {
+            return $activeWithDriver;
+        }
+
+        // 3) Ultima asignacion historica con conductor.
+        $historicWithDriver = (clone $base)
+            ->whereNotNull('driver_id')
+            ->first();
+
+        if ($historicWithDriver) {
+            return $historicWithDriver;
+        }
+
+        // 4) Si existe el vehiculo en asignaciones pero sin conductor, devolver ese registro.
+        return (clone $base)->first();
     }
 
     private function findDriverAssignmentAtDate(int $driverId): ?VehicleAssignment
@@ -1308,6 +1369,25 @@ class FuelLogManager extends Component
         }
 
         $this->drivers[$driverId] = (string) $driver->nombre;
+    }
+
+    private function ensureVehicleInOptions(?int $vehicleId): void
+    {
+        if (!$vehicleId) {
+            return;
+        }
+
+        if (array_key_exists($vehicleId, $this->vehicles)) {
+            return;
+        }
+
+        $vehicle = \App\Models\Vehicle::withTrashed()->find($vehicleId);
+        if (!$vehicle) {
+            return;
+        }
+
+        $this->vehicles[$vehicleId] = (string) $vehicle->placa;
+        $this->vehicleKmMap[$vehicleId] = $vehicle->kilometraje_actual !== null ? (float) $vehicle->kilometraje_actual : null;
     }
 
     private function updateVehicleKilometraje(?int $vehicleId, ?float $kmActual, ?float $kmInicial): void

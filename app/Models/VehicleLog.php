@@ -26,6 +26,7 @@ class VehicleLog extends Model
         'abastecimiento_combustible',
         'firma_digital',
         'ruta_json', // <--- Agregamos esto
+        'points_json',
     ];
 
     protected $casts = [
@@ -38,8 +39,12 @@ class VehicleLog extends Model
         'logitud_destino' => 'decimal:8',
         'abastecimiento_combustible' => 'boolean',
         'ruta_json' => 'array', // <--- Importante: esto lo convierte en array de PHP
+        'points_json' => 'array',
         'created_at' => 'datetime',
         'updated_at' => 'datetime',
+    ];
+    protected $appends = [
+        'points_json',
     ];
 
     protected static function booted(): void
@@ -85,6 +90,23 @@ class VehicleLog extends Model
         return null;
     }
 
+    public function getPointsJsonAttribute(): array
+    {
+        $value = $this->attributes['ruta_json'] ?? null;
+
+        if (is_string($value)) {
+            $decoded = json_decode($value, true);
+            return is_array($decoded) ? $decoded : [];
+        }
+
+        return is_array($this->ruta_json) ? $this->ruta_json : [];
+    }
+
+    public function setPointsJsonAttribute(mixed $value): void
+    {
+        $this->setAttribute('ruta_json', $value);
+    }
+
     public function normalizeRouteData(): void
     {
         [$latInicio, $lngInicio] = $this->resolveCoordinatePair(
@@ -107,13 +129,15 @@ class VehicleLog extends Model
             (string) ($this->recorrido_inicio ?? ''),
             $latInicio,
             $lngInicio,
-            'Punto de salida'
+            'Ubicacion de salida',
+            'start'
         );
         $this->recorrido_destino = $this->normalizeRouteLabel(
             (string) ($this->recorrido_destino ?? ''),
             $latDestino,
             $lngDestino,
-            'Punto de llegada'
+            'Ubicacion de llegada',
+            'end'
         );
     }
 
@@ -133,28 +157,26 @@ class VehicleLog extends Model
         return [$textLat, $textLng];
     }
 
-    private function normalizeRouteLabel(string $raw, ?float $lat, ?float $lng, string $fallback): string
+    private function normalizeRouteLabel(string $raw, ?float $lat, ?float $lng, string $fallback, string $pointType): string
     {
         $label = $this->cleanRouteLabel($raw);
         $isPlaceholder = $this->isPlaceholderRouteLabel($label);
         $isCoordsText = $this->looksLikeCoordinateText($label);
 
-        if (($label === '' || $isPlaceholder || $isCoordsText) && $lat !== null && $lng !== null) {
-            return $this->formatCoordinateLabel($lat, $lng);
+        if ($label !== '' && !$isPlaceholder && !$isCoordsText) {
+            return $this->limitRouteLabel($label);
         }
 
-        if ($label === '' || $isPlaceholder) {
-            return $fallback;
+        $fromRoute = $this->extractAddressFromRoutePoints($pointType);
+        if ($fromRoute !== null) {
+            return $fromRoute;
         }
 
-        if ($isCoordsText) {
-            [$textLat, $textLng] = $this->extractCoordinatesFromText($label);
-            if ($textLat !== null && $textLng !== null) {
-                return $this->formatCoordinateLabel($textLat, $textLng);
-            }
+        if ($lat !== null && $lng !== null) {
+            return 'Ubicacion marcada';
         }
 
-        return $this->limitRouteLabel($label);
+        return $fallback;
     }
 
     private function cleanRouteLabel(string $value): string
@@ -175,6 +197,10 @@ class VehicleLog extends Model
             return true;
         }
 
+        if ($this->looksLikeDateTimeLabel($needle)) {
+            return true;
+        }
+
         return in_array($needle, [
             'sincronizacion app',
             'en ruta',
@@ -191,6 +217,12 @@ class VehicleLog extends Model
     private function looksLikeCoordinateText(string $value): bool
     {
         return preg_match('/^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$/', $value) === 1;
+    }
+
+    private function looksLikeDateTimeLabel(string $value): bool
+    {
+        return preg_match('/^\d{1,2}\/\d{1,2}\/\d{4},\s*\d{1,2}:\d{2}/', $value) === 1
+            || preg_match('/^\d{4}-\d{2}-\d{2}t\d{2}:\d{2}/', $value) === 1;
     }
 
     private function extractCoordinatesFromText(string $value): array
@@ -248,5 +280,33 @@ class VehicleLog extends Model
         }
 
         return mb_substr($value, 0, 255);
+    }
+
+    private function extractAddressFromRoutePoints(string $pointType): ?string
+    {
+        $route = is_array($this->ruta_json) ? $this->ruta_json : [];
+        if (empty($route)) {
+            return null;
+        }
+
+        $point = null;
+        if ($pointType === 'start') {
+            $point = $route[0] ?? null;
+        } else {
+            $point = $route[array_key_last($route)] ?? null;
+        }
+
+        if (!is_array($point)) {
+            return null;
+        }
+
+        $candidate = (string) ($point['address'] ?? $point['label'] ?? $point['point_label'] ?? '');
+        $candidate = $this->cleanRouteLabel($candidate);
+
+        if ($candidate === '' || $this->isPlaceholderRouteLabel($candidate) || $this->looksLikeCoordinateText($candidate)) {
+            return null;
+        }
+
+        return $this->limitRouteLabel($candidate);
     }
 }

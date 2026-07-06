@@ -91,9 +91,56 @@ class VehicleLogManager extends Component
             $drivers = Driver::where('id', $driverId)->get(['id', 'nombre']);
             $this->drivers_id = $driverId ?: null;
         } else {
-            $vehicles = Vehicle::where('activo', true)->get(['id', 'placa', 'kilometraje_actual']);
-            $drivers = Driver::where('activo', true)->get(['id', 'nombre']);
+            $assignmentDate = $this->resolveAssignmentDate();
+            $activeAssignments = VehicleAssignment::query()
+                ->where('activo', true)
+                ->whereNotNull('vehicle_id')
+                ->whereNotNull('driver_id')
+                ->where(function ($q) use ($assignmentDate) {
+                    $q->whereNull('fecha_inicio')->orWhereDate('fecha_inicio', '<=', $assignmentDate);
+                })
+                ->where(function ($q) use ($assignmentDate) {
+                    $q->whereNull('fecha_fin')->orWhereDate('fecha_fin', '>=', $assignmentDate);
+                });
+
+            $vehicleIds = (clone $activeAssignments)
+                ->pluck('vehicle_id')
+                ->unique()
+                ->map(fn ($id) => (int) $id)
+                ->values()
+                ->all();
+
+            $driverIds = (clone $activeAssignments)
+                ->pluck('driver_id')
+                ->unique()
+                ->map(fn ($id) => (int) $id)
+                ->values()
+                ->all();
+
+            $vehicles = Vehicle::query()
+                ->where('activo', true)
+                ->whereIn('id', $vehicleIds)
+                ->get(['id', 'placa', 'kilometraje_actual']);
+            $drivers = Driver::query()
+                ->where('activo', true)
+                ->whereIn('id', $driverIds)
+                ->get(['id', 'nombre']);
         }
+
+        if ($this->vehicles_id && !$vehicles->contains('id', $this->vehicles_id)) {
+            $selectedVehicle = Vehicle::withTrashed()->find($this->vehicles_id);
+            if ($selectedVehicle) {
+                $vehicles->push($selectedVehicle);
+            }
+        }
+
+        if ($this->drivers_id && !$drivers->contains('id', $this->drivers_id)) {
+            $selectedDriver = Driver::withTrashed()->find($this->drivers_id);
+            if ($selectedDriver) {
+                $drivers->push($selectedDriver);
+            }
+        }
+
         // fecha column was renamed in the database; alias to keep view compatibility
         $fuelLogs = FuelLog::query()
             ->leftJoin('fuel_invoices as fi', 'fuel_invoice_details.fuel_invoice_id', '=', 'fi.id')
@@ -366,6 +413,19 @@ class VehicleLogManager extends Component
         }
 
         $this->kilometraje_salida = (float) $vehicle->kilometraje_actual;
+    }
+
+    private function resolveAssignmentDate(): string
+    {
+        if (!$this->fecha) {
+            return now()->toDateString();
+        }
+
+        try {
+            return \Carbon\Carbon::parse($this->fecha)->toDateString();
+        } catch (\Throwable) {
+            return now()->toDateString();
+        }
     }
 }
 

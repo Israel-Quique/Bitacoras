@@ -44,6 +44,16 @@
                 box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
                 font-size: 14px;
             }
+            .map-vehicle-icon.stale {
+                background: #b91c1c;
+                border-color: #fee2e2;
+                color: #fee2e2;
+            }
+            .map-vehicle-icon.live {
+                background: #065f46;
+                border-color: #bbf7d0;
+                color: #dcfce7;
+            }
         </style>
     @endpush
 @endonce
@@ -62,7 +72,7 @@
                 <option value="">Todos los vehiculos</option>
             </select>
             <div class="text-muted small">
-                Actualizacion cada <strong>10s</strong> |
+                Actualizacion cada <strong>20s</strong> |
                 Ultima carga: <span id="last-update">-</span>
             </div>
         </div>
@@ -106,23 +116,43 @@
                 let selectedVehicleId = null;
                 let selectedLastPoint = null;
                 let filteredVehicleId = '';
-                const vehicleIcon = L.divIcon({
-                    html: '<div class="map-vehicle-icon"><i class="fas fa-car-side"></i></div>',
-                    className: '',
-                    iconSize: [30, 30],
-                    iconAnchor: [15, 15],
-                    popupAnchor: [0, -14]
-                });
+                const refreshIntervalMs = 20000;
 
                 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
                     maxZoom: 19,
                     attribution: '&copy; OpenStreetMap'
                 }).addTo(map);
 
+                function createVehicleIcon(isStale) {
+                    return L.divIcon({
+                        html: `<div class="map-vehicle-icon ${isStale ? 'stale' : 'live'}"><i class="fas fa-car-side"></i></div>`,
+                        className: '',
+                        iconSize: [30, 30],
+                        iconAnchor: [15, 15],
+                        popupAnchor: [0, -14]
+                    });
+                }
+
+                function formatAge(seconds) {
+                    const secs = Number(seconds);
+                    if (!Number.isFinite(secs) || secs < 0) return 'sin dato';
+                    if (secs < 60) return `${Math.floor(secs)}s`;
+                    const mins = Math.floor(secs / 60);
+                    const rem = Math.floor(secs % 60);
+                    return `${mins}m ${rem}s`;
+                }
+
+                function formatSpeed(speedKmh) {
+                    const speed = Number(speedKmh);
+                    if (!Number.isFinite(speed) || speed < 0) return '-';
+                    return `${speed.toFixed(1)} km/h`;
+                }
+
                 function clearOverlays() {
                     overlays.forEach((group) => {
                         if (group.marker) map.removeLayer(group.marker);
                         if (group.path) map.removeLayer(group.path);
+                        if (group.lastKnown) map.removeLayer(group.lastKnown);
                         if (Array.isArray(group.marked)) {
                             group.marked.forEach((m) => map.removeLayer(m));
                         }
@@ -153,6 +183,10 @@
                                 ? `<div class="small text-success">Direccion actual: ${item.current_address || 'Sin direccion'}</div>`
                                 : `<div class="small text-success">Puntos recorridos: ${item.points_count || 0}</div>`
                             }
+                            <div class="small ${item.is_stale ? 'text-danger' : 'text-success'}">
+                                ${item.is_stale ? 'Sin señal' : 'En línea'} (${formatAge(item.seconds_since_update)})
+                            </div>
+                            <div class="small text-muted">Velocidad: ${formatSpeed(item.current_speed_kmh)}</div>
                             <div class="small text-primary">Puntos marcados: ${(item.marked_points || []).length}</div>
                             <div class="small text-muted">Fuente: ${effectiveMode.toUpperCase()}</div>
                         `;
@@ -196,17 +230,20 @@
                                 <strong>${item.placa || 'SIN PLACA'}</strong><br>
                                 Conductor: ${item.driver_name || 'N/A'}<br>
                                 Direccion actual: ${item.current_address || 'Sin direccion'}<br>
+                                Estado: ${item.is_stale ? 'Sin señal' : 'En línea'} (${formatAge(item.seconds_since_update)})<br>
+                                Velocidad: ${formatSpeed(item.current_speed_kmh)}<br>
                                 Origen: ${item.recorrido_inicio || 'N/A'}<br>
                                 Destino: ${item.recorrido_destino || 'N/A'}
                             </div>
                         `;
 
-                        const marker = L.marker([lat, lng], { icon: vehicleIcon }).addTo(map).bindPopup(popup);
+                        const marker = L.marker([lat, lng], { icon: createVehicleIcon(Boolean(item.is_stale)) }).addTo(map).bindPopup(popup);
                         let path = null;
                         const marked = [];
                         const allPoints = [];
+                        let lastKnown = null;
 
-                        if (effectiveMode !== 'offline' && Array.isArray(item.points) && item.points.length > 1) {
+                        if (effectiveMode === 'offline' && Array.isArray(item.points) && item.points.length > 1) {
                             const seenPoints = new Set();
                             const route = item.points
                                 .map((p) => ({
@@ -233,7 +270,17 @@
                             bounds.push([lat, lng]);
                         }
 
-                        if (effectiveMode !== 'offline' && Array.isArray(item.marked_points)) {
+                        if (item.is_stale) {
+                            lastKnown = L.circle([lat, lng], {
+                                radius: 45,
+                                color: '#dc2626',
+                                weight: 2,
+                                fillColor: '#dc2626',
+                                fillOpacity: 0.12,
+                            }).addTo(map);
+                        }
+
+                        if (effectiveMode === 'offline' && Array.isArray(item.marked_points)) {
                             item.marked_points.forEach((p, idx) => {
                                 const mLat = Number(p.lat);
                                 const mLng = Number(p.lng);
@@ -261,7 +308,7 @@
                             });
                         }
 
-                        overlays.set(item.vehicle_id, { marker, path, marked, allPoints });
+                        overlays.set(item.vehicle_id, { marker, path, marked, allPoints, lastKnown });
                     });
 
                     if (selectedItem && selectedItem.last_point) {
@@ -382,7 +429,7 @@
                 }
 
                 refreshData();
-                setInterval(refreshData, 10000);
+                setInterval(refreshData, refreshIntervalMs);
             })();
         </script>
     @endpush

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\Test;
 use Tests\TestCase;
 use App\Models\User;
 use Illuminate\Support\Facades\Http;
@@ -11,7 +12,7 @@ class FuelLogQrScrapeTest extends TestCase
 {
     use RefreshDatabase;
 
-    /** @test */
+    #[Test]
     public function scrape_from_qr_fills_liters_and_price_when_siat_returns_lista_detalle()
     {
         $admin = User::factory()->create(['role' => 'admin']);

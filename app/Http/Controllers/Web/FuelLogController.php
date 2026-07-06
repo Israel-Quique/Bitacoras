@@ -390,8 +390,6 @@ class FuelLogController extends Controller
     {
         if (!$request->is('api/*')) {
             $this->authorize('create', FuelInvoice::class);
-        } elseif (!$request->user()) {
-            abort(401);
         }
         @set_time_limit(45);
 
@@ -692,7 +690,6 @@ class FuelLogController extends Controller
         try {
             $response = Http::timeout(20)
                 ->retry(2, 350)
-                ->withOptions(['verify' => false])
                 ->withHeaders([
                     'Content-Type' => 'application/json',
                     'Accept' => 'application/json, text/plain, */*',
